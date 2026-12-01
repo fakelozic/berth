@@ -35,7 +35,8 @@ pub const usage =
     \\  docker compose run are left out.
     \\
     \\Columns:
-    \\  STATE   running (all up), partial (some), stopped (none)
+    \\  STATE   running (all up; a one-shot job that others wait for counts once
+    \\          it finished with 0), partial (some), stopped (none)
     \\  UP      containers up (running, paused or restarting) / all containers
     \\  MEMORY  memory the up containers really hold: anon + shmem from their cgroup
     \\          (cgroup v2). File cache is left out: the kernel takes it back as
@@ -43,8 +44,9 @@ pub const usage =
     \\  BOOT    yes / no / some / unknown: will Docker start it when it starts
     \\
     \\ORDER:
-    \\  start follows Compose depends_on when the project has it: service_started
-    \\  waits until running, service_healthy until healthy, and
+    \\  start follows Compose depends_on when the project has it: each container
+    \\  starts as soon as what it waits for holds, checked again just before:
+    \\  service_started waits until running, service_healthy until healthy, and
     \\  service_completed_successfully until the job exits with 0. A missing
     \\  required service, a health wait on a service without a health check, or a
     \\  cycle refuses the start before anything changes. Without depends_on, data
@@ -63,8 +65,11 @@ pub const usage =
     \\  also does not restart a container that crashes.
     \\
     \\TUI keys:
-    \\  Up/Down or j/k  move    Enter or Space  start, or stop when all are up
-    \\  b  boot on/off          r  refresh      q, Esc or Ctrl+C  quit
+    \\  Up/Down or j/k  move    Enter or Space  start, or stop when running
+    \\  x  stop                 b  boot on/off (off when every policy is always)
+    \\  r  refresh              q, Esc or Ctrl+C  quit
+    \\  Keys act only on the row shown highlighted: not on keys typed in the same
+    \\  burst as a move, nor after the window changed size.
     \\
     \\For scripts and AI agents:
     \\  Use --json. list --json gives {"projects":[{"name","ref","loose","state","up",

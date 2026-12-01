@@ -33,8 +33,13 @@ pub const Error = error{
     TimedOut,
     /// A signal asked berth to stop.
     Cancelled,
+    /// The daemon's newest API is older than `min_api`.
+    DockerTooOld,
     OutOfMemory,
 };
+
+/// The oldest Engine API berth speaks: Docker 19.03.
+pub const min_api = .{ 1, 40 };
 
 /// Set from a signal handler to make every wait give up, and every new request be refused.
 pub var cancel = std.atomic.Value(bool).init(false);
@@ -88,6 +93,7 @@ pub const Client = struct {
         const parsed = std.json.parseFromSlice(struct { ApiVersion: []const u8 = "" }, gpa, reply.body, .{ .ignore_unknown_fields = true }) catch return;
         defer parsed.deinit();
         if (validVersion(parsed.value.ApiVersion)) {
+            if (!atLeast(parsed.value.ApiVersion, min_api[0], min_api[1])) return error.DockerTooOld;
             @memcpy(self.version[0..parsed.value.ApiVersion.len], parsed.value.ApiVersion);
             self.version_len = parsed.value.ApiVersion.len;
         }
@@ -106,12 +112,13 @@ pub const Client = struct {
         const deadline = now() + timeout.quick;
         const fd = try connect(self.path, deadline);
         errdefer _ = linux.close(fd);
-        var head: [512]u8 = undefined;
-        const request = std.fmt.bufPrint(&head, "{s} {s} HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n{s}Content-Length: {d}\r\n\r\n", .{
-            method, path, if (body != null) "Content-Type: application/json\r\n" else "", if (body) |b| b.len else 0,
+        // Head and body in one buffer, so a cancel can only ever cut the request short (which
+        // Docker ignores), never let a whole one through after it.
+        var buf: [1024]u8 = undefined;
+        const request = std.fmt.bufPrint(&buf, "{s} {s} HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n{s}Content-Length: {d}\r\n\r\n{s}", .{
+            method, path, if (body != null) "Content-Type: application/json\r\n" else "", if (body) |b| b.len else 0, body orelse "",
         }) catch return error.BadReply;
         try sendAll(fd, request, deadline);
-        if (body) |b| try sendAll(fd, b, deadline);
         return fd;
     }
 
@@ -153,6 +160,14 @@ fn mapParse(e: ParseError) Error {
         error.OutOfMemory => error.OutOfMemory,
         error.Incomplete, error.BadReply => error.BadReply,
     };
+}
+
+/// Whether the API version `v` (already valid) is at least major.minor.
+pub fn atLeast(v: []const u8, major: u32, minor: u32) bool {
+    const dot = std.mem.indexOfScalar(u8, v, '.') orelse return false;
+    const a = std.fmt.parseInt(u32, v[0..dot], 10) catch return false;
+    const b = std.fmt.parseInt(u32, v[dot + 1 ..], 10) catch return false;
+    return a > major or (a == major and b >= minor);
 }
 
 /// "1.47": digits, one dot, digits. Nothing else may reach a URL.
@@ -239,12 +254,20 @@ fn connect(path: []const u8, deadline: u64) Error!i32 {
 }
 
 /// MSG_NOSIGNAL: a Docker that hangs up gives an error here, never a SIGPIPE.
+/// The cancel check and each write happen with the stop signals held back, so a signal cannot
+/// land between "not cancelled" and the bytes going out.
 fn sendAll(fd: i32, bytes: []const u8, deadline: u64) Error!void {
+    var stop = linux.sigemptyset();
+    for ([_]linux.SIG{ .TERM, .HUP, .INT }) |sig| linux.sigaddset(&stop, sig);
     var at: usize = 0;
     while (at < bytes.len) {
-        const rc = linux.sendto(fd, bytes[at..].ptr, bytes.len - at, linux.MSG.NOSIGNAL, null, 0);
-        switch (linux.errno(rc)) {
-            .SUCCESS => at += rc,
+        var old: linux.sigset_t = undefined;
+        _ = linux.sigprocmask(linux.SIG.BLOCK, &stop, &old);
+        const rc = if (cancelled()) null else linux.sendto(fd, bytes[at..].ptr, bytes.len - at, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, null, 0);
+        _ = linux.sigprocmask(linux.SIG.SETMASK, &old, null);
+        const sent = rc orelse return error.Cancelled;
+        switch (linux.errno(sent)) {
+            .SUCCESS => at += sent,
             .INTR => continue,
             .AGAIN => try waitFor(fd, linux.POLL.OUT, deadline),
             else => return error.DockerUnreachable,
@@ -273,6 +296,8 @@ pub const Scanner = struct {
     /// Next chunk-size or trailer line, for chunked replies.
     at: usize = 0,
     in_trailers: bool = false,
+    /// A chunk whose size line is read, waiting for its data at `at`.
+    chunk: ?usize = null,
     body_len: usize = 0,
     done: bool = false,
 
@@ -298,10 +323,20 @@ pub const Scanner = struct {
             },
             .until_eof => self.done = eof,
             .chunked => while (true) {
-                const line_end = std.mem.indexOfPos(u8, raw, self.at, "\r\n") orelse {
-                    if (raw.len - self.at > 1024) return error.BadReply;
+                if (self.chunk) |size| {
+                    if (raw.len - self.at < size + 2) return if (eof) error.BadReply else false;
+                    if (!std.mem.eql(u8, raw[self.at + size .. self.at + size + 2], "\r\n")) return error.BadReply;
+                    self.body_len += size;
+                    self.at += size + 2;
+                    self.chunk = null;
+                    continue;
+                }
+                // A size or trailer line is at most 1 KiB, wherever its end arrives.
+                const window = raw[self.at..@min(raw.len, self.at + max_line + 2)];
+                const line_end = self.at + (std.mem.indexOf(u8, window, "\r\n") orelse {
+                    if (window.len >= max_line + 2) return error.BadReply;
                     return if (eof) error.BadReply else false;
-                };
+                });
                 const line = raw[self.at..line_end];
                 if (self.in_trailers) {
                     if (line.len == 0) {
@@ -319,11 +354,8 @@ pub const Scanner = struct {
                     continue;
                 }
                 if (size > max_reply - self.body_len) return error.BadReply;
-                const data = line_end + 2;
-                if (raw.len - data < size + 2) return if (eof) error.BadReply else false;
-                if (!std.mem.eql(u8, raw[data + size .. data + size + 2], "\r\n")) return error.BadReply;
-                self.body_len += size;
-                self.at = data + size + 2;
+                self.at = line_end + 2;
+                self.chunk = size;
             },
         }
         return self.done;
@@ -393,11 +425,16 @@ pub const Scanner = struct {
     }
 };
 
+const max_line = 1024;
+
+/// A chunk-size line: hex digits, then nothing or ";extension". No spaces, no signs.
 fn chunkSize(line: []const u8) ParseError!usize {
     const semi = std.mem.indexOfScalar(u8, line, ';') orelse line.len;
-    const digits = std.mem.trim(u8, line[0..semi], " \t");
+    const digits = line[0..semi];
     if (digits.len == 0 or digits.len > 8) return error.BadReply;
-    return std.fmt.parseInt(usize, digits, 16) catch error.BadReply;
+    var n: usize = 0;
+    for (digits) |ch| n = n * 16 + (std.fmt.charToDigit(ch, 16) catch return error.BadReply);
+    return n;
 }
 
 /// Splits a whole HTTP/1.1 reply into its status and body, undoing chunked transfer encoding.
@@ -445,6 +482,7 @@ pub fn describe(e: Error) []const u8 {
         error.BadReply => "Docker's reply did not make sense",
         error.TimedOut => "Docker did not answer in time",
         error.Cancelled => "cancelled",
+        error.DockerTooOld => "Docker is too old: berth needs Engine API 1.40 (Docker 19.03) or newer",
         error.OutOfMemory => "out of memory",
     };
 }
@@ -576,6 +614,25 @@ test "api versions" {
     try testing.expect(!validVersion("1.4/../"));
     try testing.expect(!validVersion("v1.44"));
     try testing.expect(!validVersion(""));
+    try testing.expect(atLeast("1.40", 1, 40));
+    try testing.expect(atLeast("1.57", 1, 40));
+    try testing.expect(atLeast("2.0", 1, 40));
+    try testing.expect(!atLeast("1.39", 1, 40));
+    try testing.expect(!atLeast("1.4", 1, 40));
+}
+
+test "chunk size lines are strict" {
+    try testing.expectEqual(@as(usize, 0x1f), try chunkSize("1f"));
+    try testing.expectEqual(@as(usize, 4), try chunkSize("4;name=value"));
+    for ([_][]const u8{ " 4", "4 ", "+4", "-4", "0x4", "", "123456789", "4 ;x" }) |bad|
+        try testing.expectError(error.BadReply, chunkSize(bad));
+    // A size line longer than 1 KiB is refused even when its end has arrived.
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(testing.allocator);
+    try raw.appendSlice(testing.allocator, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4;");
+    try raw.appendNTimes(testing.allocator, 'x', 2000);
+    try raw.appendSlice(testing.allocator, "\r\nabcd\r\n0\r\n\r\n");
+    try testing.expectError(error.BadReply, parse(raw.items, true));
 }
 
 test "container ids" {

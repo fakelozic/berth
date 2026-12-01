@@ -15,12 +15,12 @@ Start and stop your Docker projects, and choose which start when the computer st
    ...
 
  Stopped notes (1.2 s)
- ↑↓ move   enter start/stop   b boot on/off   r refresh   q quit
+ ↑↓ move   enter start/stop   x stop   b boot on/off   r refresh   q quit
 ```
 
 - **Projects**: Docker Compose projects (the Supabase CLI's too). A container outside any project is its own project. One-off `docker compose run` containers are left out.
 - **Real memory**: what the containers hold, from their cgroups. File cache is left out, so it is less than `docker stats` shows, and closer to the truth.
-- **Start order**: Compose `depends_on` with its conditions (started, healthy, completed successfully), checked before anything changes; otherwise data stores first, and the rest once they are healthy.
+- **Start order**: Compose `depends_on` with its conditions (started, healthy, completed successfully): each container starts as soon as what it waits for holds. Broken dependencies are refused before anything changes. Without `depends_on`, data stores go first, and the rest once they are healthy.
 - **Boot on/off**: sets the restart policy, so a project you rarely use stops taking memory from the moment you log in. (At boot Docker starts everything at once, without health-check waits, and only containers that have run at least once.)
 - **Fast**: talks to the Docker socket directly. One static 500 KB program, about 20 ms and 1.5 MB per command; no Docker CLI, no root.
 

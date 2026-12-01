@@ -50,28 +50,29 @@ pub fn restore() void {
     _ = linux.tcsetattr(0, .NOW, &saved);
 }
 
-/// A project's identity, copied out of the snapshot so it survives reloads.
+/// A project's whole identity, copied out of the snapshot (which each reload frees).
 const Key = struct {
-    loose: bool = false,
-    text: [256]u8 = undefined,
-    len: usize = 0,
+    loose: bool,
+    text: []u8,
 
-    fn of(p: model.Project) Key {
-        var k: Key = .{ .loose = p.loose };
-        const id = p.identity();
-        k.len = @min(id.len, k.text.len);
-        @memcpy(k.text[0..k.len], id[0..k.len]);
-        return k;
+    fn of(gpa: std.mem.Allocator, p: model.Project) ?Key {
+        return .{ .loose = p.loose, .text = gpa.dupe(u8, p.identity()) catch return null };
     }
 
-    fn is(self: *const Key, p: model.Project) bool {
-        return self.loose == p.loose and std.mem.eql(u8, self.text[0..self.len], p.identity());
+    fn is(self: Key, p: model.Project) bool {
+        return self.loose == p.loose and std.mem.eql(u8, self.text, p.identity());
     }
 
-    fn same(self: *const Key, other: *const Key) bool {
-        return self.loose == other.loose and std.mem.eql(u8, self.text[0..self.len], other.text[0..other.len]);
+    fn same(self: Key, other: Key) bool {
+        return self.loose == other.loose and std.mem.eql(u8, self.text, other.text);
     }
 };
+
+/// Replaces the key in `slot`, freeing the old one.
+fn setKey(gpa: std.mem.Allocator, slot: *?Key, p: ?model.Project) void {
+    if (slot.*) |old| gpa.free(old.text);
+    slot.* = if (p) |project| Key.of(gpa, project) else null;
+}
 
 const Screen = struct {
     gpa: std.mem.Allocator,
@@ -81,11 +82,15 @@ const Screen = struct {
     snap: ?model.Snapshot = null,
     /// The selected project's identity (a loose container's ID, or a project's name), so the
     /// cursor stays on the same thing when the list changes, even when a namesake appears.
-    selected_key: Key = .{},
+    /// When that project goes away, the key stays as it was and no longer matches any row:
+    /// nothing is chosen until the person moves.
+    selected_key: ?Key = null,
     selected: usize = 0,
-    /// What the highlighted row was at the last full draw. Enter and b act only when the
-    /// selection is still exactly that: never on a row the person has not seen highlighted.
+    /// What the highlighted row was at the last full draw, and the window size it was drawn
+    /// for. Enter, x and b act only when the selection is still exactly that: never on a row
+    /// the person has not seen highlighted.
     shown_key: ?Key = null,
+    shown_size: [2]u16 = .{ 0, 0 },
     top: usize = 0,
     message: [256]u8 = undefined,
     message_len: usize = 0,
@@ -124,26 +129,39 @@ const Screen = struct {
             self.selected = 0;
             return;
         }
-        for (list, 0..) |p, i| if (self.selected_key.is(p)) {
+        const key = self.selected_key orelse {
+            self.selected = @min(self.selected, list.len - 1);
+            self.remember();
+            return;
+        };
+        for (list, 0..) |p, i| if (key.is(p)) {
             self.selected = i;
             return;
         };
+        // Gone: keep the cursor where it was, but chosen is nothing until the person moves.
         self.selected = @min(self.selected, list.len - 1);
-        self.remember();
     }
 
     fn remember(self: *Screen) void {
         const list = self.projects();
         if (list.len == 0) return;
-        self.selected_key = Key.of(list[self.selected]);
+        setKey(self.gpa, &self.selected_key, list[self.selected]);
     }
 
-    /// The selection is the row that was highlighted on screen at the last full draw.
+    fn forgetShown(self: *Screen) void {
+        setKey(self.gpa, &self.shown_key, null);
+    }
+
+    /// The selection is the row that was highlighted on screen at the last full draw, in a
+    /// window that has not changed size since (a resize can hide it, or show the note instead).
     fn targetSeen(self: *Screen) bool {
         const shown = self.shown_key orelse return false;
+        const chosen = self.selected_key orelse return false;
         const list = self.projects();
         if (list.len == 0) return false;
-        return shown.is(list[self.selected]) and shown.same(&self.selected_key);
+        const size = terminalSize();
+        if (size[0] != self.shown_size[0] or size[1] != self.shown_size[1]) return false;
+        return shown.is(list[self.selected]) and shown.same(chosen) and chosen.is(list[self.selected]);
     }
 
     fn move(self: *Screen, down: bool) void {
@@ -167,16 +185,27 @@ const Screen = struct {
         self.message_bad = bad;
     }
 
-    fn act(self: *Screen, what: enum { toggle, boot }) void {
-        if (!self.targetSeen()) return;
+    fn act(self: *Screen, what: enum { toggle, stop, boot }) void {
+        if (!self.targetSeen()) {
+            const list = self.projects();
+            if (list.len > 0 and self.selected_key != null and !self.selected_key.?.is(list[self.selected]))
+                self.say("The chosen project is gone. Move to choose another.", true);
+            return;
+        }
         const list = self.projects();
         const p = list[self.selected];
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
         const a = scratch.allocator();
         switch (what) {
-            .toggle => {
-                const start = p.upCount() < p.containers.len;
+            .toggle, .stop => {
+                // Running counts finished one-shot jobs as done, so Enter on a stack whose
+                // migration ran stops it rather than running the migration again.
+                const start = what == .toggle and !std.mem.eql(u8, p.state(), "running");
+                if (!start and p.upCount() == 0) {
+                    self.sayf(false, "{s} is already stopped", .{p.ref});
+                    return;
+                }
                 self.sayf(false, "{s} {s}...", .{ if (start) "Starting" else "Stopping", p.ref });
                 self.draw();
                 const outcome = actions.run(a, self.client, p, if (start) .start else .stop) catch {
@@ -235,9 +264,9 @@ const Screen = struct {
         const o = &self.frame;
         o.text("\x1b[H");
         if (width < min_width or height < min_height) {
-            self.shown_key = null;
+            self.forgetShown();
             var note: [64]u8 = undefined;
-            o.text(out.clip(std.fmt.bufPrint(&note, "berth: make the window bigger ({d}x{d}). q quits", .{ min_width, min_height }) catch "", width));
+            o.text(out.clipVisible(std.fmt.bufPrint(&note, "berth: make the window bigger ({d}x{d}). q quits", .{ min_width, min_height }) catch "", width));
             o.text("\x1b[K\x1b[J");
             o.flush(1);
             return;
@@ -292,8 +321,10 @@ const Screen = struct {
             const state = p.state();
             const tint = if (here) "" else if (std.mem.eql(u8, state, "running")) self.on("\x1b[32m") else if (std.mem.eql(u8, state, "partial")) self.on("\x1b[33m") else self.on("\x1b[2m");
             var row: [512]u8 = undefined;
-            const text = std.fmt.bufPrint(&row, "{s}{s:<[2]}  {3s}{4s:<8}{5s} {6s:>7} {7s:>8}  {8s:<7}", .{
-                if (here) " > " else "   ", out.clip(p.ref, name_w), name_w, tint, state, if (here) "" else self.off(), count, memory_text, p.boot().word(),
+            const label = out.fit(p.ref, name_w);
+            var gap: [256]u8 = @splat(' ');
+            const text = std.fmt.bufPrint(&row, "{s}{s}{s}  {s}{s:<8}{s} {s:>7} {s:>8}  {s:<7}", .{
+                if (here) " > " else "   ", label.text, gap[0..@min(gap.len, name_w - label.cells)], tint, state, if (here) "" else self.off(), count, memory_text, p.boot().word(),
             }) catch "";
             o.text(if (here) "\x1b[7m" else "");
             o.text(text);
@@ -308,7 +339,7 @@ const Screen = struct {
             self.line(width, "", .{});
             self.line(width, "{s}   {s}{s}", .{ self.on("\x1b[2m"), if (p.loose) "container" else "containers", self.off() });
             var longest: usize = 4;
-            for (p.containers) |c| longest = @max(longest, c.name.len);
+            for (p.containers) |c| longest = @max(longest, out.fit(c.name, 1000).cells);
             const c_w = @min(longest, 40, @max(4, width -| 50));
             const slots = detail_rows - 2;
             for (p.containers, 0..) |c, n| {
@@ -317,8 +348,10 @@ const Screen = struct {
                     break;
                 }
                 var m_buf: [16]u8 = undefined;
-                self.line(width, "   {s:<[1]}  {2s:<10} {3s:<9} {4s:>8}  {5s}", .{
-                    out.clip(c.name, c_w), c_w, out.clip(c.state, 10), out.clip(c.health orelse "", 9), if (c.up()) out.megabytes(&m_buf, c.memory) else "", c.policy orelse "?",
+                const label = out.fit(c.name, c_w);
+                var gap: [64]u8 = @splat(' ');
+                self.line(width, "   {s}{s}  {s:<10} {s:<9} {s:>8}  {s}", .{
+                    label.text, gap[0..@min(gap.len, c_w - label.cells)], out.clipVisible(c.state, 10), out.clipVisible(c.health orelse "", 9), if (c.up()) out.megabytes(&m_buf, c.memory) else "", out.clipVisible(c.policy orelse "?", 16),
                 });
             }
         }
@@ -327,14 +360,15 @@ const Screen = struct {
         o.text("\x1b[J");
         o.print("\x1b[{d};1H", .{height - 1});
         if (self.message_len > 0) {
-            o.print(" {s}{s}{s}", .{ self.on(if (self.message_bad) "\x1b[31m" else "\x1b[36m"), out.clip(self.message[0..self.message_len], width - 2), self.off() });
+            o.print(" {s}{s}{s}", .{ self.on(if (self.message_bad) "\x1b[31m" else "\x1b[36m"), out.clipVisible(self.message[0..self.message_len], width - 2), self.off() });
         }
         o.text("\x1b[K\r\n");
-        const keys = if (width >= 64) " \u{2191}\u{2193} move   enter start/stop   b boot on/off   r refresh   q quit" else " \u{2191}\u{2193} enter b r q";
+        const keys = if (width >= 72) " \u{2191}\u{2193} move   enter start/stop   x stop   b boot on/off   r refresh   q quit" else " \u{2191}\u{2193} enter x b r q";
         o.print("{s}{s}{s}\x1b[K", .{ self.on("\x1b[2m"), keys, self.off() });
         o.flush(1);
         // Only now has the person seen which row is highlighted.
-        self.shown_key = if (list.len > 0) Key.of(list[self.selected]) else null;
+        setKey(self.gpa, &self.shown_key, if (list.len > 0) list[self.selected] else null);
+        self.shown_size = size;
     }
 };
 
@@ -391,37 +425,42 @@ pub fn run(client: docker.Client, no_color: bool) Result {
 
     loop: while (!quit_signal.load(.acquire)) {
         screen.draw();
-        var fds = [_]linux.pollfd{.{ .fd = 0, .events = linux.POLL.IN, .revents = 0 }};
-        const wait: i32 = @intCast(@min(reload_ms, reload_ms -| (docker.now() - screen.loaded_at)) + 1);
-        const ready = linux.poll(&fds, 1, wait);
-        if (linux.errno(ready) == .SUCCESS and ready > 0) {
-            if (fds[0].revents & (linux.POLL.HUP | linux.POLL.ERR) != 0) break;
+        // Keys typed in one go are one burst, however the terminal splits them: after a move,
+        // whatever is already waiting is read before the next draw, so Enter, x and b in it
+        // find no row the person has seen and do nothing.
+        var moved = false;
+        while (true) {
+            var fds = [_]linux.pollfd{.{ .fd = 0, .events = linux.POLL.IN, .revents = 0 }};
+            const wait: i32 = if (moved) 0 else @intCast(@min(reload_ms, reload_ms -| (docker.now() - screen.loaded_at)) + 1);
+            const ready = linux.poll(&fds, 1, wait);
+            if (linux.errno(ready) != .SUCCESS or ready == 0) break;
+            if (fds[0].revents & (linux.POLL.HUP | linux.POLL.ERR) != 0) break :loop;
             var buf: [64]u8 = undefined;
             const n = linux.read(0, &buf, buf.len);
-            if (linux.errno(n) != .SUCCESS or n == 0) break;
+            if (linux.errno(n) != .SUCCESS or n == 0) break :loop;
+            var acted = false;
             var at: usize = 0;
-            while (at < n) {
+            while (at < n and !acted) {
                 const key = nextKey(buf[0..n], &at);
                 switch (key) {
                     .quit => break :loop,
-                    // The new row is not on screen until the next draw; until then Enter and b
-                    // have no target the person has seen.
-                    .up => {
-                        screen.move(false);
-                        screen.shown_key = null;
+                    .up, .down => {
+                        screen.move(key == .down);
+                        screen.forgetShown();
+                        moved = true;
                     },
-                    .down => {
-                        screen.move(true);
-                        screen.shown_key = null;
-                    },
-                    .toggle => {
-                        screen.act(.toggle);
-                        // The rest of this burst was typed before the result showed.
-                        break;
-                    },
-                    .boot => {
-                        screen.act(.boot);
-                        break;
+                    .toggle, .stop, .boot => {
+                        const armed = screen.shown_key != null;
+                        screen.act(switch (key) {
+                            .toggle => .toggle,
+                            .stop => .stop,
+                            else => .boot,
+                        });
+                        if (armed) {
+                            // Whatever was typed before the result showed is dropped.
+                            _ = linux.ioctl(0, linux.T.CFLSH, 0);
+                            acted = true;
+                        }
                     },
                     .refresh => {
                         screen.message_len = 0;
@@ -430,13 +469,14 @@ pub fn run(client: docker.Client, no_color: bool) Result {
                     .none => {},
                 }
             }
+            if (acted or !moved) break;
         }
         if (docker.now() - screen.loaded_at >= reload_ms) screen.reload();
     }
     return .ok;
 }
 
-const Press = enum { quit, up, down, toggle, boot, refresh, none };
+const Press = enum { quit, up, down, toggle, stop, boot, refresh, none };
 
 /// Reads one key from `bytes` at `at` and moves past it. Arrow keys are three bytes; Esc on
 /// its own (nothing after it in the same read) quits.
@@ -469,6 +509,7 @@ fn nextKey(bytes: []const u8, at: *usize) Press {
         'k', 'K' => .up,
         'j', 'J' => .down,
         '\r', '\n', ' ' => .toggle,
+        'x', 'X' => .stop,
         'b', 'B' => .boot,
         'r', 'R' => .refresh,
         else => .none,

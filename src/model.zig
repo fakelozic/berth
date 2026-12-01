@@ -58,6 +58,8 @@ pub const Container = struct {
     /// Docker starts nothing at boot that never ran, whatever its policy.
     started_before: bool = false,
     pid: i32 = 0,
+    /// The exit status, once it has exited; null when not exited or unknown.
+    exit_code: ?i32 = null,
     /// Memory the container really holds (anonymous plus shared), not counting file cache.
     memory: ?u64 = null,
     depends: []const Dep = &.{},
@@ -138,11 +140,20 @@ pub const Project = struct {
         return .some;
     }
 
+    /// A one-shot job (another service waits for it to complete) that finished with status 0.
+    /// It is done, not down: a project whose jobs ran and whose services are up is running.
+    pub fn finishedJob(self: Project, c: Container) bool {
+        if ((c.exit_code orelse return false) != 0) return false;
+        for (self.containers) |other| for (other.depends) |d| {
+            if (d.condition == .completed and std.mem.eql(u8, d.service, c.service)) return true;
+        };
+        return false;
+    }
+
     pub fn state(self: Project) []const u8 {
-        const n = self.upCount();
-        if (n == 0) return "stopped";
-        if (n == self.containers.len) return "running";
-        return "partial";
+        if (self.upCount() == 0) return "stopped";
+        for (self.containers) |c| if (!c.up() and !self.finishedJob(c)) return "partial";
+        return "running";
     }
 
     /// What stays the same across reloads: a loose container's ID, or a project's name.
@@ -275,6 +286,7 @@ fn inspectAll(arena: Allocator, client: docker.Client, containers: []Container) 
             };
             c.started_before = info.State.StartedAt.len > 0 and !std.mem.startsWith(u8, info.State.StartedAt, "0001-");
             c.pid = info.State.Pid;
+            if (std.mem.eql(u8, info.State.Status, "exited")) c.exit_code = info.State.ExitCode;
             if (info.State.Health) |h| c.health = h.Status;
             if (info.Config.Healthcheck) |h| if (h.Test) |t| {
                 c.has_health_check = t.len > 0 and !std.mem.eql(u8, t[0], "NONE");
@@ -391,11 +403,25 @@ pub fn containerCgroup(text: []const u8, id: []const u8) ?[]const u8 {
         if (!std.mem.startsWith(u8, line, "0::/")) continue;
         const rel = line[3..];
         if (std.mem.indexOf(u8, rel, "..") != null) return null;
-        const at = std.mem.indexOf(u8, rel, id) orelse return null;
-        const end = std.mem.indexOfScalarPos(u8, rel, at, '/') orelse rel.len;
-        return rel[0..end];
+        // The group whose whole name is the container's: "<id>" (cgroupfs driver) or
+        // "docker-<id>.scope" (systemd driver). A group merely containing the id is not it.
+        var end: usize = 0;
+        var parts = std.mem.splitScalar(u8, rel, '/');
+        while (parts.next()) |part| {
+            end += part.len + 1;
+            if (isContainerGroup(part, id)) return rel[0 .. end - 1];
+        }
+        return null;
     }
     return null;
+}
+
+fn isContainerGroup(part: []const u8, id: []const u8) bool {
+    if (std.mem.eql(u8, part, id)) return true;
+    const pre = "docker-";
+    const post = ".scope";
+    return part.len == pre.len + id.len + post.len and std.mem.startsWith(u8, part, pre) and
+        std.mem.endsWith(u8, part, post) and std.mem.eql(u8, part[pre.len .. pre.len + id.len], id);
 }
 
 fn readFile(path: [:0]const u8, buf: []u8) ?[]const u8 {
@@ -563,6 +589,9 @@ test "the container's own cgroup, and nobody else's" {
     try testing.expectEqual(@as(?[]const u8, null), containerCgroup("12:memory:/docker/" ++ id ++ "\n", id));
     try testing.expectEqual(@as(?[]const u8, null), containerCgroup("0::/../" ++ id ++ "\n", id));
     try testing.expectEqual(@as(?[]const u8, null), containerCgroup("0::/x\n", "abc"));
+    // A group that merely contains the id (a reused PID elsewhere) is not the container's.
+    try testing.expectEqual(@as(?[]const u8, null), containerCgroup("0::/backup-" ++ id ++ "\n", id));
+    try testing.expectEqual(@as(?[]const u8, null), containerCgroup("0::/system.slice/docker-" ++ id ++ ".scope.bak\n", id));
 }
 
 test "compose depends_on label" {

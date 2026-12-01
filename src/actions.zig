@@ -50,35 +50,95 @@ pub fn run(arena: Allocator, client: docker.Client, project: model.Project, verb
             return out;
         },
     };
-    const count = p.waves.len;
-    // Conditions already seen true, so a container many others lean on is checked once.
-    var met: std.ArrayList(model.Need) = .empty;
-    var w: usize = 0;
-    while (w < count) : (w += 1) {
-        // Stop goes in reverse: what depends on something stops before it.
-        const wave = p.waves[if (verb == .start) w else count - 1 - w];
-        if (verb == .start) {
-            for (wave) |i| for (p.needs[i]) |need| {
-                if (failures.items.len > 0) break;
-                const seen = for (met.items) |m| {
-                    if (m.index == need.index and m.wait == need.wait) break true;
-                } else false;
-                if (seen) continue;
-                const c = project.containers[need.index];
-                waitFor(client, c, need.wait) catch |e| {
-                    try failures.append(arena, .{ .container = c.name, .message = try std.fmt.allocPrint(arena, "{s}, so the rest was not started", .{whyNotReady(e)}) });
-                    break;
-                };
-                try met.append(arena, need);
-            };
-            if (failures.items.len > 0) break;
-        }
-        try batch(arena, client, project.containers, wave, verb, &out, &failures);
-        if (failures.items.len > 0) break;
+    switch (verb) {
+        .start => try startAll(arena, client, project, p, &out, &failures),
+        // Stop goes by waves in reverse: what depends on something stops before it.
+        .stop => {
+            var w = p.waves.len;
+            while (w > 0 and failures.items.len == 0) {
+                w -= 1;
+                try batch(arena, client, project.containers, p.waves[w], .stop, &out, &failures);
+            }
+        },
     }
     out.failures = failures.items;
     out.elapsed_ms = docker.now() - began;
     return out;
+}
+
+/// Starts each container as soon as everything it needs holds, checking each need again right
+/// before it is sent: a service waiting for a job to finish and another waiting for the same
+/// container to be healthy each start at their own moment, and nothing starts on a condition
+/// that has since stopped being true.
+fn startAll(arena: Allocator, client: docker.Client, project: model.Project, p: model.Plan, out: *Outcome, failures: *std.ArrayList(Failure)) Allocator.Error!void {
+    const cs = project.containers;
+    const sent = try arena.alloc(bool, cs.len);
+    @memset(sent, false);
+    // When each container's wait began: once everything it needs had been asked to start.
+    const since = try arena.alloc(?u64, cs.len);
+    @memset(since, null);
+    var remaining = cs.len;
+    var ready: std.ArrayList(usize) = .empty;
+    var checked: std.ArrayList(struct { need: model.Need, result: Check }) = .empty;
+    var poll_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer poll_arena.deinit();
+    while (remaining > 0) {
+        if (docker.cancelled()) {
+            try failures.append(arena, .{ .container = project.ref, .message = "cancelled, so the rest was not started" });
+            return;
+        }
+        _ = poll_arena.reset(.retain_capacity);
+        const a = poll_arena.allocator();
+        ready.clearRetainingCapacity();
+        checked.clearRetainingCapacity();
+        for (cs, 0..) |_, i| {
+            if (sent[i]) continue;
+            const asked = for (p.needs[i]) |need| {
+                if (!sent[need.index]) break false;
+            } else true;
+            if (!asked) continue;
+            const began = since[i] orelse docker.now();
+            since[i] = began;
+            var limit = ready_timeout_ms;
+            for (p.needs[i]) |need| if (need.wait == .completed) {
+                limit = job_timeout_ms;
+            };
+            const deadline = began + limit;
+            var waiting_on: ?usize = null;
+            for (p.needs[i]) |need| {
+                // Each container is asked about once a round, however many wait on it.
+                const result = for (checked.items) |seen| {
+                    if (seen.need.index == need.index and seen.need.wait == need.wait) break seen.result;
+                } else blk: {
+                    const r = check(client, a, cs[need.index], need.wait, deadline);
+                    try checked.append(arena, .{ .need = need, .result = r });
+                    break :blk r;
+                };
+                switch (result) {
+                    .met => {},
+                    .waiting => waiting_on = waiting_on orelse need.index,
+                    .failed => |e| {
+                        try failures.append(arena, .{ .container = cs[need.index].name, .message = try std.fmt.allocPrint(arena, "{s}, so the rest was not started", .{whyNotReady(e)}) });
+                        return;
+                    },
+                }
+            }
+            if (waiting_on) |w| {
+                if (docker.now() >= deadline) {
+                    try failures.append(arena, .{ .container = cs[w].name, .message = "was not ready in time, so the rest was not started" });
+                    return;
+                }
+            } else try ready.append(arena, i);
+        }
+        if (ready.items.len > 0) {
+            try batch(arena, client, cs, ready.items, .start, out, failures);
+            for (ready.items) |i| sent[i] = true;
+            remaining -= ready.items.len;
+            if (failures.items.len > 0) return;
+            continue;
+        }
+        sleepMs(250);
+    }
 }
 
 fn requestFor(c: model.Container, verb: Verb) Request {
@@ -145,51 +205,43 @@ fn whyNotReady(e: WaitError) []const u8 {
     };
 }
 
-/// Polls one container until it is as `want` says. Each poll has its own small arena, so a
-/// long wait holds one reply at a time.
-fn waitFor(client: docker.Client, c: model.Container, want: model.Wait) WaitError!void {
-    const deadline = docker.now() + if (want == .completed) job_timeout_ms else ready_timeout_ms;
+const Check = union(enum) { met, waiting, failed: WaitError };
+
+/// Asks Docker once whether container `c` is as `want` says. The call gets only the time
+/// left before `deadline`, so a slow Docker cannot stretch the wait.
+fn check(client: docker.Client, a: Allocator, c: model.Container, want: model.Wait, deadline: u64) Check {
     var target: [128]u8 = undefined;
     const path = std.fmt.bufPrint(&target, "/containers/{s}/json", .{c.id}) catch unreachable;
-    var poll_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer poll_arena.deinit();
-    while (true) {
-        _ = poll_arena.reset(.retain_capacity);
-        const a = poll_arena.allocator();
-        // Each check gets only the time that is left, so the deadline holds.
-        const left = @max(deadline -| docker.now(), 1);
-        const reply = client.call(a, "GET", path, null, @min(left, docker.timeout.quick)) catch |e| switch (e) {
-            error.TimedOut => return error.TimedOut,
-            error.Cancelled => return error.Cancelled,
-            else => return error.Unreachable,
-        };
-        if (reply.status != 200) return error.Unreachable;
-        const info = model.parseInspected(a, reply.body) orelse return error.Unreachable;
-        const s = info.State;
-        const running = s.Running and !s.Paused and !s.Restarting;
-        switch (want) {
-            .completed => {
-                if (std.mem.eql(u8, s.Status, "exited")) return if (s.ExitCode == 0) {} else error.Failed;
-                if (std.mem.eql(u8, s.Status, "dead")) return error.Failed;
-            },
-            .running => {
-                if (running) return;
-                if (!s.Running and !s.Restarting) return error.Stopped;
-            },
-            .healthy, .healthy_if_checked => {
-                if (!s.Running and !s.Restarting) return error.Stopped;
-                if (s.Health) |h| {
-                    if (running and std.mem.eql(u8, h.Status, "healthy")) return;
-                    if (std.mem.eql(u8, h.Status, "unhealthy")) return error.Unhealthy;
-                } else if (want == .healthy) {
-                    return error.NoHealthCheck;
-                } else if (running) return;
-            },
-        }
-        if (docker.now() >= deadline) return error.TimedOut;
-        if (docker.cancelled()) return error.Cancelled;
-        sleepMs(@min(250, deadline -| docker.now()));
+    const left = @max(deadline -| docker.now(), 1);
+    const reply = client.call(a, "GET", path, null, @min(left, docker.timeout.quick)) catch |e| return .{ .failed = switch (e) {
+        error.TimedOut => error.TimedOut,
+        error.Cancelled => error.Cancelled,
+        else => error.Unreachable,
+    } };
+    if (reply.status != 200) return .{ .failed = error.Unreachable };
+    const info = model.parseInspected(a, reply.body) orelse return .{ .failed = error.Unreachable };
+    const s = info.State;
+    const running = s.Running and !s.Paused and !s.Restarting;
+    switch (want) {
+        .completed => {
+            if (std.mem.eql(u8, s.Status, "exited")) return if (s.ExitCode == 0) .met else .{ .failed = error.Failed };
+            if (std.mem.eql(u8, s.Status, "dead")) return .{ .failed = error.Failed };
+        },
+        .running => {
+            if (running) return .met;
+            if (!s.Running and !s.Restarting) return .{ .failed = error.Stopped };
+        },
+        .healthy, .healthy_if_checked => {
+            if (!s.Running and !s.Restarting) return .{ .failed = error.Stopped };
+            if (s.Health) |h| {
+                if (running and std.mem.eql(u8, h.Status, "healthy")) return .met;
+                if (std.mem.eql(u8, h.Status, "unhealthy")) return .{ .failed = error.Unhealthy };
+            } else if (want == .healthy) {
+                return .{ .failed = error.NoHealthCheck };
+            } else if (running) return .met;
+        },
     }
+    return .waiting;
 }
 
 /// Sets every container's restart policy: `always` lets Docker start it at boot, `no` never.

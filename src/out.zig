@@ -187,9 +187,23 @@ pub fn doneJson(o: *Buf, all: []const Done) void {
     o.text("]}\n");
 }
 
-/// The longest start of `s` that shows at most `cols` characters: escape sequences take no
-/// columns, and a UTF-8 character counts once and is never cut.
-pub fn clipVisible(s: []const u8, cols: usize) []const u8 {
+/// Terminal columns a character takes: 0 for combining marks and zero-width characters,
+/// 2 for East Asian wide and full-width characters and most emoji, otherwise 1.
+pub fn cellWidth(cp: u21) u2 {
+    if (cp < 0x300) return 1;
+    if ((cp >= 0x300 and cp <= 0x36f) or (cp >= 0x200b and cp <= 0x200f) or (cp >= 0xfe00 and cp <= 0xfe0f) or
+        (cp >= 0x1ab0 and cp <= 0x1aff) or (cp >= 0x20d0 and cp <= 0x20ff) or (cp >= 0xe0100 and cp <= 0xe01ef)) return 0;
+    if ((cp >= 0x1100 and cp <= 0x115f) or (cp >= 0x2e80 and cp <= 0x303e) or (cp >= 0x3041 and cp <= 0x33ff) or
+        (cp >= 0x3400 and cp <= 0x4dbf) or (cp >= 0x4e00 and cp <= 0x9fff) or (cp >= 0xa000 and cp <= 0xa4cf) or
+        (cp >= 0xac00 and cp <= 0xd7a3) or (cp >= 0xf900 and cp <= 0xfaff) or (cp >= 0xfe30 and cp <= 0xfe4f) or
+        (cp >= 0xff00 and cp <= 0xff60) or (cp >= 0xffe0 and cp <= 0xffe6) or (cp >= 0x1f300 and cp <= 0x1f64f) or
+        (cp >= 0x1f900 and cp <= 0x1f9ff) or (cp >= 0x20000 and cp <= 0x3fffd)) return 2;
+    return 1;
+}
+
+/// The longest start of `s` that fits in `cols` terminal columns, and the columns it takes.
+/// Escape sequences take none; a character is never cut, nor a wide one let past the edge.
+pub fn fit(s: []const u8, cols: usize) struct { text: []const u8, cells: usize } {
     var i: usize = 0;
     var shown: usize = 0;
     while (i < s.len) {
@@ -199,16 +213,18 @@ pub fn clipVisible(s: []const u8, cols: usize) []const u8 {
             i = @min(j + 1, s.len);
             continue;
         }
-        if (shown == cols) break;
         const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
-        i = @min(i + len, s.len);
-        shown += 1;
+        const end = @min(i + len, s.len);
+        const w: usize = if (len == 1 or end - i != len) 1 else cellWidth(std.unicode.utf8Decode(s[i..end]) catch 0xfffd);
+        if (shown + w > cols) break;
+        shown += w;
+        i = end;
     }
-    return s[0..i];
+    return .{ .text = s[0..i], .cells = shown };
 }
 
-pub fn clip(s: []const u8, n: usize) []const u8 {
-    return if (s.len <= n) s else s[0..n];
+pub fn clipVisible(s: []const u8, cols: usize) []const u8 {
+    return fit(s, cols).text;
 }
 
 test "json strings are escaped" {
@@ -232,6 +248,10 @@ test "clipping counts what shows" {
     try std.testing.expectEqualStrings("ab", clipVisible("abc", 2));
     try std.testing.expectEqualStrings("\u{2191}\u{2193}", clipVisible("\u{2191}\u{2193} move", 2));
     try std.testing.expectEqualStrings("", clipVisible("abc", 0));
+    // Wide characters take two columns, and never stick out past the edge.
+    try std.testing.expectEqualStrings("a\u{754c}", clipVisible("a\u{754c}\u{754c}", 4));
+    try std.testing.expectEqual(@as(usize, 3), fit("a\u{754c}\u{754c}", 4).cells);
+    try std.testing.expectEqual(@as(usize, 2), fit("e\u{301}x", 2).cells);
 }
 
 test "megabytes" {

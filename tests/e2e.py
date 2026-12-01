@@ -59,13 +59,32 @@ def _ask_docker(method, path, body=None, headers=None):
         conn.close()
 
 
-def _ours(item):
-    return any(n.startswith("/" + PREFIX) for n in item.get("Names") or [])
+# Full IDs of the containers this run created. Nothing else is ever listed, changed or removed.
+CREATED = set()
 
 
-def _our_ids():
-    _, _, _, body = _ask_docker("GET", "/containers/json?all=1")
-    return {c["Id"] for c in json.loads(body) if _ours(c)}
+def _own_name(name):
+    """A container's own name, like /berth-e2e-x. A legacy link alias (/berth-e2e-x/db) is
+    another container's name for it, so it does not count."""
+    return name.startswith("/" + PREFIX) and name.count("/") == 1
+
+
+def is_ours(cid):
+    """Docker looks up an exact name before an ID, so the ID is checked by asking Docker what
+    it resolves to: the same full ID, with one of our own names, created by this run."""
+    if not re.fullmatch(r"[0-9a-f]{64}", cid) or cid not in CREATED:
+        return False
+    status, _, _, body = _ask_docker("GET", f"/containers/{cid}/json")
+    if status != 200:
+        return False
+    info = json.loads(body)
+    return info.get("Id") == cid and _own_name(info.get("Name", ""))
+
+
+def remove_ours(ids):
+    for cid in ids:
+        if is_ours(cid):
+            docker("rm", "-f", cid, check=False)
 
 
 ALLOWED = re.compile(r"^(?:/v\d+\.\d+)?(/version|/_ping|/containers/json|/containers/([0-9a-f]{64})/(json|start|stop|unpause|update))(?:\?.*)?$")
@@ -92,7 +111,7 @@ def _serve(conn):
                 return
             body += chunk
         m = ALLOWED.match(target)
-        ok = bool(m) and (m.group(2) is None or m.group(2) in _our_ids())
+        ok = bool(m) and (m.group(2) is None or is_ours(m.group(2)))
         if ok and m.group(2) is None and m.group(1) != "/containers/json":
             ok = method == "GET"
         if ok and m.group(1) == "/containers/json":
@@ -105,7 +124,7 @@ def _serve(conn):
         fwd = {k: v for k, v in headers.items() if k.lower() == "content-type"}
         status, reason, ctype, reply = _ask_docker(method, target, body or None, fwd)
         if m.group(1) == "/containers/json" and status == 200:
-            reply = json.dumps([c for c in json.loads(reply) if _ours(c)]).encode()
+            reply = json.dumps([c for c in json.loads(reply) if c.get("Id") in CREATED]).encode()
         # Chunked, like Docker's own list replies, so berth's chunked reading is exercised too.
         out = b"HTTP/1.1 %d %s\r\nContent-Type: %s\r\nTransfer-Encoding: chunked\r\n\r\n" % (status, reason.encode(), ctype.encode())
         for i in range(0, len(reply), 4096):
@@ -139,9 +158,16 @@ def berth(*args, env=None):
 
 
 def cleanup():
-    names = docker("ps", "-aq", "--filter", f"name=^{PREFIX}", check=False).split()
-    if names:
-        docker("rm", "-f", *names, check=False)
+    """Removes what this run created, and leftovers of an earlier run: by full ID, and only
+    after Docker confirms that ID is a container whose own name starts with the prefix."""
+    remove_ours(list(CREATED))
+    leftovers = docker("ps", "-a", "--no-trunc", "--filter", f"name=^{PREFIX}", "--format", "{{.ID}}", check=False).split()
+    for cid in leftovers:
+        if not re.fullmatch(r"[0-9a-f]{64}", cid):
+            continue
+        info = (json.loads(docker("inspect", "--type", "container", cid, check=False) or "[]") or [{}])[0]
+        if info.get("Id") == cid and _own_name(info.get("Name", "")):
+            docker("rm", "-f", cid, check=False)
 
 
 def create(name, project, image, *cmd, health=None, retries=1, depends=None, service=None, restart="no", labels=()):
@@ -155,7 +181,9 @@ def create(name, project, image, *cmd, health=None, retries=1, depends=None, ser
         args += ["--label", f"com.docker.compose.depends_on={depends}"]
     if health:
         args += ["--health-cmd", health, "--health-interval", "1s", "--health-retries", str(retries), "--health-start-period", "0s"]
-    docker(*args, image, *cmd)
+    cid = docker(*args, image, *cmd)
+    assert re.fullmatch(r"[0-9a-f]{64}", cid), cid
+    CREATED.add(cid)
 
 
 def inspect(name):
@@ -220,6 +248,12 @@ def setup():
     create("f-api", "f", ALPINE, *SLEEP, service="api", depends="db:service_started:false")
     create("g-db", "g", ALPINE, *SLEEP, service="db", depends="")
     create("g-api", "g", ALPINE, *SLEEP, service="api", depends="db:service_healthy:false")
+    # h: one service waits for the task to be healthy, another for it to finish. Each must
+    # start at its own moment, whichever is looked at first.
+    create("h-task", "h", ALPINE, "sh", "-c", "touch /tmp/ok; sleep 4; exit 0",
+           health="test -f /tmp/ok", retries=3, service="task", depends="")
+    create("h-a-after", "h", ALPINE, *SLEEP, service="a-after", depends="task:service_completed_successfully:false")
+    create("h-b-healthy", "h", ALPINE, *SLEEP, service="b-healthy", depends="task:service_healthy:false")
     # Never started: boot on must not claim it boots.
     create("never", None, ALPINE, *SLEEP)
 
@@ -364,6 +398,23 @@ def tui_starts_stops_and_restores_the_terminal():
     read_until(b"\x1b[7m > " + (PREFIX + "loose").encode())
     os.write(fd, b"\r")
     read_until(b"Stopped " + (PREFIX + "loose").encode())
+    # x stops too.
+    seen = b""
+    read_until(b"\x1b[7m > " + (PREFIX + "loose").encode())
+    os.write(fd, b"\r")
+    read_until(b"Started " + (PREFIX + "loose").encode())
+    seen = b""
+    read_until(b"\x1b[7m > " + (PREFIX + "loose").encode())
+    os.write(fd, b"x")
+    read_until(b"Stopped " + (PREFIX + "loose").encode())
+    # A burst longer than one read, ending in a move and Enter: still one burst.
+    seen = b""
+    read_until(b"\x1b[7m > " + (PREFIX + "loose").encode())
+    os.write(fd, b"\x00" * 63 + b"j\r")
+    read_until(b"\x1b[7m > " + (PREFIX + "never").encode())
+    time.sleep(1)
+    assert not inspect("never")["State"]["Running"], "Enter after a split burst acted"
+    os.write(fd, b"k")
     # A move and Enter in one burst: the new row was never shown, so Enter must do nothing.
     seen = b""
     read_until(b"\x1b[7m > " + (PREFIX + "loose").encode())
@@ -405,7 +456,19 @@ def a_job_must_finish_before_the_rest():
     m = inspect("d-migrate")["State"]
     assert m["Status"] == "exited" and m["ExitCode"] == 0
     assert started_at("d-api") - started_at("d-migrate") >= 0.8, "api started before the job finished"
+    assert project("d")["state"] == "running", "a job that finished counts as done"
     berth("stop", PREFIX + "d")
+
+
+def each_service_starts_when_its_own_wait_is_over():
+    code, out, err = berth("start", PREFIX + "h", "--json")
+    assert code == 0, (out, err)
+    assert inspect("h-a-after")["State"]["Running"] and inspect("h-b-healthy")["State"]["Running"]
+    t = inspect("h-task")["State"]
+    assert t["Status"] == "exited" and t["ExitCode"] == 0
+    # The health waiter started while the task ran; the other only once it had finished.
+    assert started_at("h-a-after") - started_at("h-b-healthy") >= 1.5
+    berth("stop", PREFIX + "h")
 
 
 def a_failed_job_stops_the_start():
@@ -531,6 +594,27 @@ def tui_survives_every_window_size():
             assert os.waitstatus_to_exitcode(status) == 0, (cols, rows, os.waitstatus_to_exitcode(status))
 
 
+def tui_does_not_act_after_a_resize():
+    import fcntl
+    import struct
+    import termios
+    pid, fd, read_until = tui_session(100, 30)
+    read_until((PREFIX + "never").encode())
+    names = [p["ref"] for p in json.loads(berth("list", "--json")[1])["projects"]]
+    os.write(fd, b"j" * names.index(PREFIX + "never"))
+    read_until(b"\x1b[7m > " + (PREFIX + "never").encode())
+    time.sleep(0.5)
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 6, 30, 0, 0))
+    os.write(fd, b"\r")
+    time.sleep(2)
+    assert not inspect("never")["State"]["Running"], "Enter acted in a window that changed size"
+    os.write(fd, b"q")
+    read_until(b"\x1b[?1049l")
+    _, status = os.waitpid(pid, 0)
+    os.close(fd)
+    assert os.waitstatus_to_exitcode(status) == 0
+
+
 def tui_sigterm_restores_the_terminal():
     pid, fd, read_until = tui_session(80, 24)
     read_until(b"PROJECT")
@@ -549,10 +633,11 @@ try:
               starting_again_is_not_an_error, stop_is_quick_and_complete, compose_depends_on_sets_the_waves,
               an_unhealthy_data_store_stops_the_start, boot_on_and_off, mistakes_exit_2_and_change_nothing,
               unreachable_docker_exits_3, help_is_complete, not_a_terminal_means_list,
-              same_name_project_and_container, a_job_must_finish_before_the_rest, a_failed_job_stops_the_start,
+              same_name_project_and_container, a_job_must_finish_before_the_rest,
+              each_service_starts_when_its_own_wait_is_over, a_failed_job_stops_the_start,
               broken_dependencies_change_nothing, paused_containers_are_stopped_and_unpaused,
               never_started_does_not_claim_boot, output_that_cannot_be_written_is_an_error,
-              tui_starts_stops_and_restores_the_terminal, tui_small_window_says_so,
+              tui_starts_stops_and_restores_the_terminal, tui_small_window_says_so, tui_does_not_act_after_a_resize,
               tui_sigterm_restores_the_terminal, tui_survives_every_window_size,
               only_throwaway_containers_are_visible):
         test(t)

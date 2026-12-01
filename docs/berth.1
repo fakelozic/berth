@@ -45,7 +45,8 @@ group).
 .SH COMMANDS
 .TP
 .B list\fR, \fBls
-Every project: STATE (running, partial or stopped), UP (containers up, meaning running,
+Every project: STATE (running, partial or stopped; a one-shot job that others wait for
+counts as done once it finished with status 0), UP (containers up, meaning running,
 paused or restarting, out of all), MEMORY and BOOT (yes, no, some or unknown).
 .TP
 .BI start " NAME..."
@@ -83,7 +84,8 @@ When any container in a project carries Compose's
 .B depends_on
 label,
 .B start
-follows it, a step at a time:
+follows it. Each container starts as soon as what it waits for holds, checked again just
+before it starts:
 .B service_started
 waits until the service runs,
 .B service_healthy
@@ -131,7 +133,10 @@ not describe a container.
 Move.
 .TP
 .BR Enter ", " Space
-Start the project, or stop it if every container is up.
+Start the project, or stop it if it is running.
+.TP
+.B x
+Stop the project, also when only part of it is up.
 .TP
 .B b
 Boot on, or off when every container's restart policy is already
@@ -144,10 +149,12 @@ columns by 6 rows.
 .BR q ", " Esc ", " Ctrl+C
 Quit.
 .PP
-Enter and
+Enter,
+.B x
+and
 .B b
-act only on the row highlighted on screen: keys typed after a move and before the screen
-shows the new row do nothing.
+act only on the row highlighted on screen: keys typed in the same burst as a move, or after
+the window changed size, do nothing until the screen shows the row again.
 .SH JSON
 .B list \-\-json
 prints
