@@ -1,0 +1,170 @@
+.TH BERTH 1 "December 2026" "berth 0.1.0" "User Commands"
+.SH NAME
+berth \- start and stop Docker projects, and choose which start at boot
+.SH SYNOPSIS
+.B berth
+.br
+.B berth list
+.RB [ \-\-json ]
+.br
+.B berth start
+.IR NAME ...\&
+.RB | " \-\-all" " [" \-\-json ]
+.br
+.B berth stop
+.IR NAME ...\&
+.RB | " \-\-all" " [" \-\-json ]
+.br
+.B berth boot on\fR|\fBoff
+.IR NAME ...\&
+.RB | " \-\-all" " [" \-\-json ]
+.SH DESCRIPTION
+.B berth
+shows your Docker projects with their state, the memory they really use, and whether they
+start when the computer starts. Run bare in a terminal, it opens a TUI. Every TUI action is
+also a command, for scripts and AI agents.
+.PP
+A project is a Docker Compose project: the containers sharing a
+.B com.docker.compose.project
+label, which the Supabase CLI sets too. A container outside any project is a project of its
+own, under its container name.
+.PP
+.B berth
+talks to the Docker socket directly. It needs no root, only access to the socket (membership
+of the
+.B docker
+group).
+.SH COMMANDS
+.TP
+.B list\fR, \fBls
+Every project: STATE (running, partial or stopped), RUNNING (running/all containers), MEMORY
+and BOOT (yes, no or some).
+.TP
+.BI start " NAME..."
+Starts the projects' containers. See
+.BR ORDER .
+Starting a running project is not an error.
+.TP
+.BI stop " NAME..."
+Stops the projects' containers, dependents first, with 10 seconds' grace each before Docker
+kills them. Containers in the same step stop at the same time.
+.TP
+.BR "boot on" | off " \fINAME...\fR"
+Sets every container's restart policy to
+.B always
+(Docker starts it at boot) or
+.B no
+(it stays stopped).
+.TP
+.B help
+The usage text. Also
+.BR \-h ", " \-\-help .
+.SH OPTIONS
+.TP
+.B \-\-json
+Machine-readable output on standard output. Errors still go to standard error.
+.TP
+.B \-\-all
+Every project, instead of names.
+.TP
+.BR \-V ", " \-\-version
+The version.
+.SH ORDER
+When any container in a project carries Compose's
+.B depends_on
+label,
+.B start
+follows it: each step starts once what it depends on is running, or healthy where Compose
+asked for
+.BR service_healthy .
+.PP
+Without it, data stores go first: containers whose image is postgres, mysql, mariadb, redis,
+valkey, keydb or mongo. The rest start once those are healthy (or running, when they have no
+health check). This is what a Supabase stack needs.
+.PP
+A data store gets 120 seconds to become healthy. If it reports unhealthy or runs out of time,
+the rest of the project is not started and the command fails.
+.SH MEMORY
+MEMORY is what the running containers really hold: the anonymous and shared memory from each
+container's cgroup. File cache is left out because the kernel hands it back the moment
+anything else needs it, so berth shows less than
+.BR "docker stats" .
+.SH BOOT
+.B always
+and
+.B unless-stopped
+count as starting at boot, but
+.B unless-stopped
+only while the container runs: Docker does not start one at boot that was stopped by hand.
+With
+.BR no ,
+Docker also does not restart a container that crashes.
+.SH TUI
+.TP
+.BR Up / Down ", " j / k
+Move.
+.TP
+.BR Enter ", " Space
+Start the project, or stop it if every container runs.
+.TP
+.B b
+Boot on, or off if it is already on for every container.
+.TP
+.B r
+Reload now. The screen reloads by itself every 2 seconds.
+.TP
+.BR q ", " Esc ", " Ctrl+C
+Quit.
+.SH JSON
+.B list \-\-json
+prints
+.PP
+.nf
+{"projects":[{"name","loose","state","running","total",
+  "memory_bytes","boot","containers":[{"name","service","image",
+  "state","health","restart_policy","boot","memory_bytes"}]}]}
+.fi
+.PP
+.BR start ", " stop " and " boot
+print
+.PP
+.nf
+{"ok","results":[{"name","action","ok","changed","already",
+  "elapsed_ms","failures":[{"container","message"}]}]}
+.fi
+.PP
+.B memory_bytes
+and
+.B health
+are null when unknown. Commands never ask questions.
+.SH EXIT STATUS
+.TP
+.B 0
+Done.
+.TP
+.B 1
+Something failed; the failures say what.
+.TP
+.B 2
+Bad usage, or a NAME that is not a project. Nothing was changed.
+.TP
+.B 3
+Docker could not be reached.
+.SH ENVIRONMENT
+.TP
+.B DOCKER_HOST
+.BI unix:// path
+to use another socket. Other kinds of host are refused.
+.TP
+.B NO_COLOR
+Any value: no colours in the TUI.
+.SH EXAMPLES
+.nf
+berth list
+berth stop shop blog
+berth boot off \-\-all
+berth start shop \-\-json
+.fi
+.SH SEE ALSO
+.BR docker (1),
+.BR docker-compose (1)

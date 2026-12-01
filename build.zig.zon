@@ -1,0 +1,8 @@
+.{
+    .name = .berth,
+    .version = "0.1.0",
+    .fingerprint = 0x76673da7b00f673f,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{ "build.zig", "build.zig.zon", "src", "docs", "scripts", "tests", "LICENSE", "README.md" },
+}

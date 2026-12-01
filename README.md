@@ -1,0 +1,59 @@
+# berth
+
+Start and stop your Docker projects, and choose which start when the computer starts. A small TUI, and every action is also a command with JSON output, so scripts and AI agents can use it too.
+
+```
+ berth                                          3 of 8 running  636 MB
+
+   PROJECT        STATE     RUNNING   MEMORY  BOOT
+ > shop           running       7/7   591 MB  yes
+   blog           running       1/1    21 MB  yes
+   notes          stopped       0/3        -  no
+
+   containers
+   shop-db        running    healthy      22 MB  always
+   ...
+
+ Stopped notes (1.2 s)
+ ↑↓ move   enter start/stop   b boot on/off   r refresh   q quit
+```
+
+- **Projects**: Docker Compose projects (the Supabase CLI's too). A container outside any project is its own project.
+- **Real memory**: what the containers hold, from their cgroups. File cache is left out, so it is less than `docker stats` shows, and closer to the truth.
+- **Start order**: Compose `depends_on` when the project has it; otherwise data stores first, and the rest once they are healthy.
+- **Boot on/off**: sets the restart policy, so a project you rarely use stops taking memory from the moment you log in.
+- **Fast**: talks to the Docker socket directly. One static 500 KB program, about 20 ms and 1.5 MB per command; no Docker CLI, no root.
+
+## Use
+
+```sh
+berth                     # the TUI
+berth list                # every project: state, memory, boot
+berth start shop          # start, data stores first
+berth stop shop blog      # stop, several at once
+berth boot off --all      # nothing starts at boot
+berth list --json         # for scripts and agents
+```
+
+`berth --help` and `man berth` say everything, including the JSON shapes and exit codes.
+
+## Install
+
+Needs Linux, Docker, and [Zig](https://ziglang.org) 0.17.1 to build.
+
+```sh
+scripts/install.sh        # builds, then copies berth to ~/.local/bin and the man page to ~/.local/share/man
+```
+
+You need access to the Docker socket (the `docker` group).
+
+## Check
+
+```sh
+zig build test                            # unit tests
+python3 -I tests/e2e.py zig-out/bin/berth # against real Docker, on throwaway berth-e2e-* containers it removes
+```
+
+## Licence
+
+GPL-3.0. See [LICENSE](LICENSE).
