@@ -27,7 +27,15 @@ also a command, for scripts and AI agents.
 A project is a Docker Compose project: the containers sharing a
 .B com.docker.compose.project
 label, which the Supabase CLI sets too. A container outside any project is a project of its
-own, under its container name.
+own, under its container name. When a Compose project has the same name,
+.B list
+shows that container as
+.BI / NAME ,
+so every name it shows means one thing;
+.BI / NAME
+works for any such container. One-off containers left by
+.B docker compose run
+are not part of any project and are not shown.
 .PP
 .B berth
 talks to the Docker socket directly. It needs no root, only access to the socket (membership
@@ -37,24 +45,25 @@ group).
 .SH COMMANDS
 .TP
 .B list\fR, \fBls
-Every project: STATE (running, partial or stopped), RUNNING (running/all containers), MEMORY
-and BOOT (yes, no or some).
+Every project: STATE (running, partial or stopped), UP (containers up, meaning running,
+paused or restarting, out of all), MEMORY and BOOT (yes, no, some or unknown).
 .TP
 .BI start " NAME..."
-Starts the projects' containers. See
+Starts the projects' containers, and unpauses paused ones. See
 .BR ORDER .
-Starting a running project is not an error.
+Starting a project that is up is not an error.
 .TP
 .BI stop " NAME..."
-Stops the projects' containers, dependents first, with 10 seconds' grace each before Docker
-kills them. Containers in the same step stop at the same time.
+Stops the projects' containers, paused ones too, dependents first, with 10 seconds' grace
+each before Docker kills them. Containers in the same step stop at the same time.
 .TP
 .BR "boot on" | off " \fINAME...\fR"
 Sets every container's restart policy to
 .B always
 (Docker starts it at boot) or
 .B no
-(it stays stopped).
+(it stays stopped). See
+.BR BOOT .
 .TP
 .B help
 The usage text. Also
@@ -74,44 +83,62 @@ When any container in a project carries Compose's
 .B depends_on
 label,
 .B start
-follows it: each step starts once what it depends on is running, or healthy where Compose
-asked for
-.BR service_healthy .
+follows it, a step at a time:
+.B service_started
+waits until the service runs,
+.B service_healthy
+until its health check says healthy, and
+.B service_completed_successfully
+until it exits with status 0. A required service with no container, a health wait on a
+service without a health check, or a cycle refuses the whole start before anything changes.
 .PP
-Without it, data stores go first: containers whose image is postgres, mysql, mariadb, redis,
-valkey, keydb or mongo. The rest start once those are healthy (or running, when they have no
-health check). This is what a Supabase stack needs.
+Without
+.BR depends_on ,
+data stores go first: containers whose image is postgres, mysql, mariadb, redis, valkey,
+keydb or mongo. The rest start once those are healthy (or running, when they have no health
+check). This is what a Supabase stack needs.
 .PP
-A data store gets 120 seconds to become healthy. If it reports unhealthy or runs out of time,
-the rest of the project is not started and the command fails.
+A wait gives up after 120 seconds (10 minutes for a job that must finish). If what is waited
+for reports unhealthy, stops, fails or runs out of time, the rest of the project is not
+started and the command fails.
 .SH MEMORY
-MEMORY is what the running containers really hold: the anonymous and shared memory from each
-container's cgroup. File cache is left out because the kernel hands it back the moment
-anything else needs it, so berth shows less than
+MEMORY is what the up containers really hold: the anonymous and shared memory from each
+container's own cgroup, found through its process (cgroup v2). File cache is left out because
+the kernel hands it back the moment anything else needs it, so berth shows less than
 .BR "docker stats" .
+It shows
+.B \-
+when nothing is up, or when the kernel would not say for one of the containers.
 .SH BOOT
-.B always
-and
+.B "boot on"
+sets the restart policy
+.BR always ,
+.B "boot off"
+sets
+.BR no .
+Docker then starts the containers with itself, all at once: depends_on and health waits do
+not apply at boot. Docker never starts at boot a container that has not run once, so BOOT
+says no for it until it has.
 .B unless-stopped
-count as starting at boot, but
-.B unless-stopped
-only while the container runs: Docker does not start one at boot that was stopped by hand.
+counts as yes while the container is up: Docker skips it at boot if it was stopped by hand.
 With
 .BR no ,
-Docker also does not restart a container that crashes.
+Docker also does not restart a container that crashes. BOOT says unknown when Docker would
+not describe a container.
 .SH TUI
 .TP
 .BR Up / Down ", " j / k
 Move.
 .TP
 .BR Enter ", " Space
-Start the project, or stop it if every container runs.
+Start the project, or stop it if every container is up.
 .TP
 .B b
 Boot on, or off if it is already on for every container.
 .TP
 .B r
-Reload now. The screen reloads by itself every 2 seconds.
+Reload now. The screen reloads by itself every 2 seconds. The window must be at least 46
+columns by 6 rows.
 .TP
 .BR q ", " Esc ", " Ctrl+C
 Quit.
@@ -120,7 +147,7 @@ Quit.
 prints
 .PP
 .nf
-{"projects":[{"name","loose","state","running","total",
+{"projects":[{"name","ref","loose","state","up","total",
   "memory_bytes","boot","containers":[{"name","service","image",
   "state","health","restart_policy","boot","memory_bytes"}]}]}
 .fi
@@ -133,23 +160,28 @@ print
   "elapsed_ms","failures":[{"container","message"}]}]}
 .fi
 .PP
-.B memory_bytes
-and
-.B health
-are null when unknown. Commands never ask questions.
+.B ref
+is the name to pass to commands.
+.BR memory_bytes ,
+.BR health ,
+.B restart_policy
+and a container's
+.B boot
+are null when unknown. Failures go into the JSON on standard output; standard error stays
+empty. Commands never ask questions.
 .SH EXIT STATUS
 .TP
 .B 0
 Done.
 .TP
 .B 1
-Something failed; the failures say what.
+Something failed; the failures say what. Also when the output could not be written.
 .TP
 .B 2
-Bad usage, or a NAME that is not a project. Nothing was changed.
+Bad usage, or a NAME that is not there. Nothing was changed.
 .TP
 .B 3
-Docker could not be reached.
+Docker could not be reached when berth asked for the containers.
 .SH ENVIRONMENT
 .TP
 .B DOCKER_HOST

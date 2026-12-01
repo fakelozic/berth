@@ -5,10 +5,10 @@ Start and stop your Docker projects, and choose which start when the computer st
 ```
  berth                                          3 of 8 running  636 MB
 
-   PROJECT        STATE     RUNNING   MEMORY  BOOT
- > shop           running       7/7   591 MB  yes
-   blog           running       1/1    21 MB  yes
-   notes          stopped       0/3        -  no
+   PROJECT        STATE         UP   MEMORY  BOOT
+ > shop           running      7/7   591 MB  yes
+   blog           running      1/1    21 MB  yes
+   notes          stopped      0/3        -  no
 
    containers
    shop-db        running    healthy      22 MB  always
@@ -18,10 +18,10 @@ Start and stop your Docker projects, and choose which start when the computer st
  ↑↓ move   enter start/stop   b boot on/off   r refresh   q quit
 ```
 
-- **Projects**: Docker Compose projects (the Supabase CLI's too). A container outside any project is its own project.
+- **Projects**: Docker Compose projects (the Supabase CLI's too). A container outside any project is its own project. One-off `docker compose run` containers are left out.
 - **Real memory**: what the containers hold, from their cgroups. File cache is left out, so it is less than `docker stats` shows, and closer to the truth.
-- **Start order**: Compose `depends_on` when the project has it; otherwise data stores first, and the rest once they are healthy.
-- **Boot on/off**: sets the restart policy, so a project you rarely use stops taking memory from the moment you log in.
+- **Start order**: Compose `depends_on` with its conditions (started, healthy, completed successfully), checked before anything changes; otherwise data stores first, and the rest once they are healthy.
+- **Boot on/off**: sets the restart policy, so a project you rarely use stops taking memory from the moment you log in. (At boot Docker starts everything at once; it does not wait on health checks.)
 - **Fast**: talks to the Docker socket directly. One static 500 KB program, about 20 ms and 1.5 MB per command; no Docker CLI, no root.
 
 ## Use

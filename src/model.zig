@@ -1,6 +1,6 @@
 //! What berth knows about: containers, grouped into projects, with the memory they hold and
 //! whether they start at boot. Loading asks Docker once for the list and once per container
-//! (all at the same time) for the restart policy and health, then reads memory from the kernel.
+//! (up to 32 at a time) for the details, then reads memory from each container's cgroup.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -11,16 +11,34 @@ pub const Boot = enum {
     yes,
     no,
     some,
+    /// Docker would not say for at least one container.
+    unknown,
 
     pub fn word(self: Boot) []const u8 {
         return @tagName(self);
     }
 };
 
+/// Compose `depends_on` conditions.
+pub const Condition = enum {
+    started,
+    healthy,
+    completed,
+
+    fn parse(text: []const u8) ?Condition {
+        if (std.mem.eql(u8, text, "service_started")) return .started;
+        if (std.mem.eql(u8, text, "service_healthy")) return .healthy;
+        if (std.mem.eql(u8, text, "service_completed_successfully")) return .completed;
+        return null;
+    }
+};
+
 pub const Dep = struct {
     service: []const u8,
-    /// Compose `condition: service_healthy`: wait for the health check, not just the start.
-    healthy: bool,
+    condition: Condition,
+    /// Compose `required: false`: a missing service is fine. Compose writes this as the fourth
+    /// field; older Compose writes three fields, meaning required.
+    required: bool = true,
 };
 
 pub const Container = struct {
@@ -31,23 +49,44 @@ pub const Container = struct {
     image: []const u8,
     /// Docker's state: running, exited, created, paused, restarting, removing or dead.
     state: []const u8,
-    /// healthy, unhealthy or starting; null without a health check.
+    /// healthy, unhealthy or starting while it runs; null otherwise or without a health check.
     health: ?[]const u8 = null,
-    /// Docker's restart policy: no, always, unless-stopped or on-failure.
-    policy: []const u8 = "no",
+    /// It has a health check, whether or not it runs.
+    has_health_check: bool = false,
+    /// Docker's restart policy (no, always, unless-stopped, on-failure); null when unknown.
+    policy: ?[]const u8 = null,
+    /// Docker starts nothing at boot that never ran, whatever its policy.
+    started_before: bool = false,
+    pid: i32 = 0,
     /// Memory the container really holds (anonymous plus shared), not counting file cache.
     memory: ?u64 = null,
     depends: []const Dep = &.{},
 
-    pub fn running(self: Container) bool {
-        return std.mem.eql(u8, self.state, "running") or std.mem.eql(u8, self.state, "restarting");
+    fn is(self: Container, state: []const u8) bool {
+        return std.mem.eql(u8, self.state, state);
     }
 
-    /// Whether Docker will start it when it starts, at boot. `unless-stopped` follows the
-    /// last start or stop, so a stopped one stays stopped.
-    pub fn boots(self: Container) bool {
-        if (std.mem.eql(u8, self.policy, "always")) return true;
-        if (std.mem.eql(u8, self.policy, "unless-stopped")) return self.running();
+    /// Holds a process and its memory: running, paused or restarting. These need a stop.
+    pub fn up(self: Container) bool {
+        return self.is("running") or self.is("paused") or self.is("restarting");
+    }
+
+    pub fn paused(self: Container) bool {
+        return self.is("paused");
+    }
+
+    /// Running for real: not paused, not between restarts.
+    pub fn ready(self: Container) bool {
+        return self.is("running");
+    }
+
+    /// Whether Docker will start it when it starts, at boot.
+    pub fn boots(self: Container) ?bool {
+        const policy = self.policy orelse return null;
+        if (!self.started_before) return false;
+        if (std.mem.eql(u8, policy, "always")) return true;
+        // Docker skips an unless-stopped container at boot if it was stopped by hand.
+        if (std.mem.eql(u8, policy, "unless-stopped")) return self.up();
         return false;
     }
 
@@ -67,53 +106,66 @@ pub const Project = struct {
     name: []const u8,
     /// A container with no Compose project, shown under its own name.
     loose: bool,
+    /// The name to show and to type: the name, or /NAME for a loose container whose name a
+    /// Compose project also has. So every name `list` shows means exactly one thing.
+    ref: []const u8,
     containers: []Container,
 
-    pub fn runningCount(self: Project) usize {
+    pub fn upCount(self: Project) usize {
         var n: usize = 0;
-        for (self.containers) |c| n += @intFromBool(c.running());
+        for (self.containers) |c| n += @intFromBool(c.up());
         return n;
     }
 
-    /// Null when the kernel did not say for any running container.
+    /// Null unless the kernel said for every container that holds memory.
     pub fn memory(self: Project) ?u64 {
         var total: u64 = 0;
-        var known = false;
-        for (self.containers) |c| if (c.memory) |m| {
-            total += m;
-            known = true;
-        };
-        return if (known) total else null;
+        for (self.containers) |c| {
+            if (!c.up()) continue;
+            total += c.memory orelse return null;
+        }
+        return total;
     }
 
     pub fn boot(self: Project) Boot {
         var yes: usize = 0;
-        for (self.containers) |c| yes += @intFromBool(c.boots());
+        for (self.containers) |c| {
+            const b = c.boots() orelse return .unknown;
+            yes += @intFromBool(b);
+        }
         if (yes == 0) return .no;
         if (yes == self.containers.len) return .yes;
         return .some;
     }
 
     pub fn state(self: Project) []const u8 {
-        const n = self.runningCount();
+        const n = self.upCount();
         if (n == 0) return "stopped";
         if (n == self.containers.len) return "running";
         return "partial";
+    }
+
+    pub fn same(self: Project, loose: bool, name: []const u8) bool {
+        return self.loose == loose and std.mem.eql(u8, self.name, name);
     }
 };
 
 pub const Snapshot = struct {
     projects: []Project,
 
+    /// A name exactly as `list` shows it (see `Project.ref`), or /NAME for any loose container.
     pub fn find(self: Snapshot, name: []const u8) ?*Project {
-        for (self.projects) |*p| if (std.mem.eql(u8, p.name, name)) return p;
+        for (self.projects) |*p| if (std.mem.eql(u8, p.ref, name)) return p;
+        if (name.len > 1 and name[0] == '/') {
+            for (self.projects) |*p| if (p.same(true, name[1..])) return p;
+        }
         return null;
     }
 };
 
 /// Asks Docker for every container and groups them. Everything lives in `arena`.
 pub fn load(arena: Allocator, client: docker.Client) docker.Error!Snapshot {
-    const reply = try client.call(arena, "GET", "/containers/json?all=1", null);
+    const reply = try client.call(arena, "GET", "/containers/json?all=1", null, docker.timeout.quick);
     if (reply.status != 200) {
         docker.remember(arena, reply);
         return error.DockerSaidNo;
@@ -127,54 +179,92 @@ pub fn load(arena: Allocator, client: docker.Client) docker.Error!Snapshot {
     };
     const listed = std.json.parseFromSliceLeaky([]Listed, arena, reply.body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return error.BadReply;
 
-    const containers = try arena.alloc(Container, listed.len);
-    const projects_of = try arena.alloc(?[]const u8, listed.len);
-    for (listed, containers, projects_of) |l, *c, *project| {
+    var containers: std.ArrayList(Container) = .empty;
+    var projects_of: std.ArrayList(?[]const u8) = .empty;
+    for (listed) |l| {
+        if (!docker.validId(l.Id)) return error.BadReply;
         var name: []const u8 = if (l.Names.len > 0) l.Names[0] else l.Id;
         if (name.len > 0 and name[0] == '/') name = name[1..];
-        project.* = null;
+        var project: ?[]const u8 = null;
         var service = name;
         var depends: []const Dep = &.{};
         if (l.Labels) |labels| {
+            // `docker compose run` leaves one-off containers (migrations, shells). They are not
+            // part of the project's services: starting them would run the job again.
+            if (labels.map.get("com.docker.compose.oneoff")) |o| {
+                if (std.ascii.eqlIgnoreCase(o, "true")) continue;
+            }
             if (labels.map.get("com.docker.compose.project")) |p| {
-                if (p.len > 0) project.* = p;
+                if (p.len > 0) project = p;
             }
             if (labels.map.get("com.docker.compose.service")) |s| {
                 if (s.len > 0) service = s;
             }
             if (labels.map.get("com.docker.compose.depends_on")) |d| depends = try parseDepends(arena, d);
         }
-        c.* = .{ .id = l.Id, .name = name, .service = service, .image = l.Image, .state = l.State, .depends = depends };
+        try containers.append(arena, .{ .id = l.Id, .name = name, .service = service, .image = l.Image, .state = l.State, .depends = depends });
+        try projects_of.append(arena, project);
     }
 
-    try inspectAll(arena, client, containers);
-    for (containers) |*c| {
-        if (c.running()) c.memory = readMemory(c.id);
+    try inspectAll(arena, client, containers.items);
+    for (containers.items) |*c| {
+        if (c.up()) c.memory = readMemory(c.pid, c.id);
     }
-    return .{ .projects = try group(arena, containers, projects_of) };
+    return .{ .projects = try group(arena, containers.items, projects_of.items) };
 }
 
-/// Restart policy and health come only from inspecting each container. All are asked at once.
+pub const Inspected = struct {
+    State: struct {
+        Status: []const u8 = "",
+        Running: bool = false,
+        Paused: bool = false,
+        Restarting: bool = false,
+        Pid: i32 = 0,
+        ExitCode: i32 = 0,
+        StartedAt: []const u8 = "",
+        Health: ?struct { Status: []const u8 = "" } = null,
+    } = .{},
+    Config: struct { Healthcheck: ?struct { Test: ?[]const []const u8 = null } = null } = .{},
+    HostConfig: struct { RestartPolicy: struct { Name: []const u8 = "" } = .{} } = .{},
+};
+
+pub fn parseInspected(arena: Allocator, body: []const u8) ?Inspected {
+    return std.json.parseFromSliceLeaky(Inspected, arena, body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch null;
+}
+
+/// Restart policy, health and the process come only from inspecting each container.
+/// A container Docker would not describe keeps its policy unknown, never a guess.
 fn inspectAll(arena: Allocator, client: docker.Client, containers: []Container) docker.Error!void {
-    const fds = try arena.alloc(?i32, containers.len);
-    for (containers, fds) |c, *fd| {
-        var target: [128]u8 = undefined;
-        fd.* = client.send("GET", std.fmt.bufPrint(&target, "/containers/{s}/json", .{c.id}) catch return error.BadReply, null) catch null;
-    }
-    const Inspected = struct {
-        State: struct { Health: ?struct { Status: []const u8 = "" } = null } = .{},
-        HostConfig: struct { RestartPolicy: struct { Name: []const u8 = "" } = .{} } = .{},
-    };
-    for (containers, fds) |*c, fd| {
-        const reply = client.finish(arena, fd orelse continue) catch continue;
-        if (reply.status != 200) continue;
-        const info = std.json.parseFromSliceLeaky(Inspected, arena, reply.body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch continue;
-        if (info.HostConfig.RestartPolicy.Name.len > 0) c.policy = info.HostConfig.RestartPolicy.Name;
-        if (info.State.Health) |h| c.health = h.Status;
+    var start: usize = 0;
+    while (start < containers.len) : (start += docker.max_in_flight) {
+        const part = containers[start..@min(start + docker.max_in_flight, containers.len)];
+        const batch = try docker.Batch.init(arena, part.len);
+        defer batch.closeRest();
+        for (part, 0..) |c, i| {
+            var target: [128]u8 = undefined;
+            const path = std.fmt.bufPrint(&target, "/containers/{s}/json", .{c.id}) catch unreachable;
+            batch.fds[i] = client.send("GET", path, null) catch null;
+        }
+        for (part, 0..) |*c, i| {
+            const fd = batch.take(i) orelse continue;
+            const reply = client.finish(arena, fd, docker.timeout.quick) catch |e| switch (e) {
+                error.Cancelled, error.OutOfMemory => |x| return x,
+                else => continue,
+            };
+            if (reply.status != 200) continue;
+            const info = parseInspected(arena, reply.body) orelse continue;
+            c.policy = if (info.HostConfig.RestartPolicy.Name.len > 0) info.HostConfig.RestartPolicy.Name else "no";
+            c.started_before = info.State.StartedAt.len > 0 and !std.mem.startsWith(u8, info.State.StartedAt, "0001-");
+            c.pid = info.State.Pid;
+            if (info.State.Health) |h| c.health = h.Status;
+            if (info.Config.Healthcheck) |h| if (h.Test) |t| {
+                c.has_health_check = t.len > 0 and !std.mem.eql(u8, t[0], "NONE");
+            };
+        }
     }
 }
 
-/// Compose writes `service:condition:restart` pairs, comma separated.
+/// Compose writes `service:condition:restart[:required]` items, comma separated.
 pub fn parseDepends(arena: Allocator, label: []const u8) Allocator.Error![]const Dep {
     var list: std.ArrayList(Dep) = .empty;
     var items = std.mem.splitScalar(u8, label, ',');
@@ -184,8 +274,11 @@ pub fn parseDepends(arena: Allocator, label: []const u8) Allocator.Error![]const
         var parts = std.mem.splitScalar(u8, trimmed, ':');
         const service = parts.first();
         if (service.len == 0) continue;
-        const condition = parts.next() orelse "service_started";
-        try list.append(arena, .{ .service = service, .healthy = std.mem.eql(u8, condition, "service_healthy") });
+        // An unknown condition is treated as the strictest berth knows how to wait for.
+        const condition = if (parts.next()) |c| Condition.parse(c) orelse .healthy else .started;
+        _ = parts.next();
+        const required = if (parts.next()) |r| !std.ascii.eqlIgnoreCase(r, "false") else true;
+        try list.append(arena, .{ .service = service, .condition = condition, .required = required });
     }
     return list.toOwnedSlice(arena);
 }
@@ -207,14 +300,18 @@ pub fn group(arena: Allocator, containers: []Container, projects_of: []const ?[]
             if (p != null and std.mem.eql(u8, p.?, name)) try members.append(arena, c);
         }
         std.mem.sort(Container, members.items, {}, lessContainer);
-        try projects.append(arena, .{ .name = name, .loose = false, .containers = members.items });
+        try projects.append(arena, .{ .name = name, .loose = false, .ref = name, .containers = members.items });
     }
     var loose: std.ArrayList(Project) = .empty;
     for (containers, projects_of) |c, p| {
         if (p != null) continue;
         const one = try arena.alloc(Container, 1);
         one[0] = c;
-        try loose.append(arena, .{ .name = c.name, .loose = true, .containers = one });
+        const clash = for (names.items) |n| {
+            if (std.mem.eql(u8, n, c.name)) break true;
+        } else false;
+        const ref = if (clash) try std.fmt.allocPrint(arena, "/{s}", .{c.name}) else c.name;
+        try loose.append(arena, .{ .name = c.name, .loose = true, .ref = ref, .containers = one });
     }
     std.mem.sort(Project, loose.items, {}, lessProject);
     try projects.appendSlice(arena, loose.items);
@@ -233,27 +330,54 @@ fn lessProject(_: void, a: Project, b: Project) bool {
     return lessText({}, a.name, b.name);
 }
 
-/// Memory from the container's cgroup: anon + shmem bytes. File cache is left out because the
-/// kernel hands it back the moment anything else needs it.
-pub fn readMemory(id: []const u8) ?u64 {
+/// Memory from the container's own cgroup (cgroup v2), found through its main process, so a
+/// custom cgroup parent or rootless Docker works too. Anon + shmem bytes: file cache is left
+/// out because the kernel hands it back the moment anything else needs it.
+pub fn readMemory(pid: i32, id: []const u8) ?u64 {
+    if (pid > 0) {
+        var path: [64]u8 = undefined;
+        var text: [4096]u8 = undefined;
+        const proc = std.fmt.bufPrintSentinel(&path, "/proc/{d}/cgroup", .{pid}, 0) catch return null;
+        if (readFile(proc, &text)) |lines| {
+            if (cgroupV2Path(lines)) |rel| {
+                var stat: [512]u8 = undefined;
+                const z = std.fmt.bufPrintSentinel(&stat, "/sys/fs/cgroup{s}/memory.stat", .{rel}, 0) catch return null;
+                var buf: [8192]u8 = undefined;
+                if (readFile(z, &buf)) |s| if (parseStat(s)) |bytes| return bytes;
+            }
+        }
+    }
+    // The process is gone or hidden: try where Docker puts containers by default.
     const places = [_][]const u8{
         "/sys/fs/cgroup/system.slice/docker-{s}.scope/memory.stat",
         "/sys/fs/cgroup/docker/{s}/memory.stat",
     };
     inline for (places) |place| {
         var path: [256]u8 = undefined;
+        var buf: [8192]u8 = undefined;
         const z = std.fmt.bufPrintSentinel(&path, place, .{id}, 0) catch return null;
-        if (readStat(z)) |bytes| return bytes;
+        if (readFile(z, &buf)) |s| if (parseStat(s)) |bytes| return bytes;
     }
     return null;
 }
 
-fn readStat(path: [:0]const u8) ?u64 {
+/// The `0::/path` line of /proc/PID/cgroup. Paths with `..` are refused.
+pub fn cgroupV2Path(text: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "0::/")) continue;
+        const rel = line[3..];
+        if (std.mem.indexOf(u8, rel, "..") != null) return null;
+        return rel;
+    }
+    return null;
+}
+
+fn readFile(path: [:0]const u8, buf: []u8) ?[]const u8 {
     const rc = linux.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
     if (linux.errno(rc) != .SUCCESS) return null;
     const fd: i32 = @intCast(rc);
     defer _ = linux.close(fd);
-    var buf: [8192]u8 = undefined;
     var len: usize = 0;
     while (len < buf.len) {
         const n = linux.read(fd, buf[len..].ptr, buf.len - len);
@@ -265,7 +389,7 @@ fn readStat(path: [:0]const u8) ?u64 {
         if (n == 0) break;
         len += n;
     }
-    return parseStat(buf[0..len]);
+    return buf[0..len];
 }
 
 pub fn parseStat(text: []const u8) ?u64 {
@@ -279,153 +403,265 @@ pub fn parseStat(text: []const u8) ?u64 {
         if (std.mem.eql(u8, key, "anon")) anon = value;
         if (std.mem.eql(u8, key, "shmem")) shmem = value;
     }
-    return if (anon) |a| a + shmem else null;
+    const a = anon orelse return null;
+    return std.math.add(u64, a, shmem) catch null;
 }
 
-/// Start order, as waves. Each wave starts together. Before a wave starts, the containers it
-/// waits for must be healthy (when they have a health check) or at least running.
-pub const Plan = struct {
-    /// wave[i] lists container indexes.
-    waves: [][]usize,
-    /// Per container: wait for its health check before the next wave.
-    wait_healthy: []bool,
+/// What must be true of a container before the next wave starts.
+pub const Wait = enum {
+    none,
+    /// Running (not paused, not restarting).
+    running,
+    /// Its health check says healthy.
+    healthy,
+    /// Healthy when it has a health check, else running: for data stores found by image name.
+    healthy_if_checked,
+    /// Exited with code 0.
+    completed,
+
+    fn stricter(a: Wait, b: Wait) Wait {
+        return if (@backingInt(b) > @backingInt(a)) b else a;
+    }
 };
 
-/// Compose `depends_on` decides when any container in the project carries it. Without it,
-/// data stores go first and must be healthy before the rest start: what a Supabase stack needs.
-pub fn plan(arena: Allocator, containers: []const Container) Allocator.Error!Plan {
+/// Start order, as waves. Each wave starts together; then berth waits for what the next waves
+/// lean on.
+pub const Plan = struct {
+    /// waves[i] lists container indexes.
+    waves: [][]usize,
+    wait: []Wait,
+};
+
+pub const PlanProblem = struct {
+    container: []const u8 = "",
+    message: []const u8 = "",
+};
+
+pub const PlanError = error{ Unplannable, OutOfMemory };
+
+/// Compose `depends_on` decides when any container in the project carries it, checked up front:
+/// a required service with no container, a health condition on a service with no health check,
+/// or a cycle refuses the whole start before anything changes. Without `depends_on`, data stores
+/// go first, and the rest start once they are healthy: what a Supabase stack needs.
+/// With `lenient` (for stop) problems are ignored and every container still gets a wave.
+pub fn plan(arena: Allocator, containers: []const Container, lenient: bool, problem: *PlanProblem) PlanError!Plan {
     const n = containers.len;
-    const level = try arena.alloc(usize, n);
-    const wait_healthy = try arena.alloc(bool, n);
-    @memset(level, 0);
-    @memset(wait_healthy, false);
+    const wait = try arena.alloc(Wait, n);
+    @memset(wait, .none);
+    // needs[i] = indexes that must be ready before container i starts.
+    const needs = try arena.alloc(std.ArrayList(usize), n);
+    for (needs) |*l| l.* = .empty;
 
     var any_depends = false;
     for (containers) |c| any_depends = any_depends or c.depends.len > 0;
 
     if (any_depends) {
-        for (containers) |c| for (c.depends) |d| for (containers, 0..) |other, j| {
-            if (d.healthy and std.mem.eql(u8, other.service, d.service)) wait_healthy[j] = true;
-        };
-        // Longest chain of dependencies; n rounds is enough without a cycle, and stops one.
-        var round: usize = 0;
-        while (round < n) : (round += 1) {
-            var changed = false;
-            for (containers, 0..) |c, i| for (c.depends) |d| for (containers, 0..) |other, j| {
-                if (i != j and std.mem.eql(u8, other.service, d.service) and level[i] < level[j] + 1) {
-                    level[i] = level[j] + 1;
-                    changed = true;
+        for (containers, 0..) |c, i| for (c.depends) |d| {
+            var found = false;
+            for (containers, 0..) |other, j| {
+                if (i == j or !std.mem.eql(u8, other.service, d.service)) continue;
+                found = true;
+                if (d.condition == .healthy and !other.has_health_check and !lenient) {
+                    problem.* = .{ .container = c.name, .message = try std.fmt.allocPrint(arena, "waits for {s} to be healthy, but {s} has no health check", .{ d.service, other.name }) };
+                    return error.Unplannable;
                 }
-            };
-            if (!changed) break;
-        }
-        for (level) |*l| l.* = @min(l.*, n);
+                try needs[i].append(arena, j);
+                wait[j] = wait[j].stricter(switch (d.condition) {
+                    .started => .running,
+                    .healthy => .healthy,
+                    .completed => .completed,
+                });
+            }
+            if (!found and d.required and !lenient) {
+                problem.* = .{ .container = c.name, .message = try std.fmt.allocPrint(arena, "needs service {s}, which has no container", .{d.service}) };
+                return error.Unplannable;
+            }
+        };
     } else {
         var stores: usize = 0;
         for (containers) |c| stores += @intFromBool(c.isDataStore());
         if (stores > 0 and stores < n) {
             for (containers, 0..) |c, i| {
-                if (c.isDataStore()) wait_healthy[i] = true else level[i] = 1;
+                if (c.isDataStore()) {
+                    wait[i] = .healthy_if_checked;
+                    continue;
+                }
+                for (containers, 0..) |other, j| if (other.isDataStore()) try needs[i].append(arena, j);
             }
         }
     }
 
-    var top: usize = 0;
-    for (level) |l| top = @max(top, l);
-    const waves = try arena.alloc([]usize, top + 1);
-    for (waves, 0..) |*wave, w| {
-        var members: std.ArrayList(usize) = .empty;
-        for (level, 0..) |l, i| if (l == w) try members.append(arena, i);
-        wave.* = members.items;
+    // Kahn's algorithm in rounds: each round is a wave of everything whose needs are placed.
+    const placed = try arena.alloc(bool, n);
+    @memset(placed, false);
+    var waves: std.ArrayList([]usize) = .empty;
+    var left = n;
+    while (left > 0) {
+        var wave: std.ArrayList(usize) = .empty;
+        for (needs, 0..) |need, i| {
+            if (placed[i]) continue;
+            const free = for (need.items) |j| {
+                if (!placed[j]) break false;
+            } else true;
+            if (free) try wave.append(arena, i);
+        }
+        if (wave.items.len == 0) {
+            if (!lenient) {
+                for (containers, 0..) |c, i| if (!placed[i]) {
+                    problem.* = .{ .container = c.name, .message = "is part of a depends_on cycle" };
+                    break;
+                };
+                return error.Unplannable;
+            }
+            // Lenient: whatever is left goes last, together.
+            for (placed, 0..) |p, i| if (!p) try wave.append(arena, i);
+        }
+        for (wave.items) |i| placed[i] = true;
+        left -= wave.items.len;
+        try waves.append(arena, wave.items);
     }
-    return .{ .waves = waves, .wait_healthy = wait_healthy };
+    return .{ .waves = waves.items, .wait = wait };
 }
 
+const testing = std.testing;
+
 test "memory leaves out file cache" {
-    try std.testing.expectEqual(@as(?u64, 5414912 + 8192), parseStat("anon 5414912\nfile 40701952\nkernel 5849088\nshmem 8192\n"));
-    try std.testing.expectEqual(@as(?u64, null), parseStat("file 1\n"));
-    try std.testing.expectEqual(@as(?u64, null), parseStat(""));
+    try testing.expectEqual(@as(?u64, 5414912 + 8192), parseStat("anon 5414912\nfile 40701952\nkernel 5849088\nshmem 8192\n"));
+    try testing.expectEqual(@as(?u64, null), parseStat("file 1\n"));
+    try testing.expectEqual(@as(?u64, null), parseStat(""));
+    try testing.expectEqual(@as(?u64, null), parseStat("anon 18446744073709551615\nshmem 1\n"));
+}
+
+test "cgroup v2 path" {
+    try testing.expectEqualStrings("/system.slice/docker-ab.scope", cgroupV2Path("0::/system.slice/docker-ab.scope\n").?);
+    try testing.expectEqualStrings("/x", cgroupV2Path("12:memory:/old\n0::/x").?);
+    try testing.expectEqual(@as(?[]const u8, null), cgroupV2Path("12:memory:/docker/ab\n"));
+    try testing.expectEqual(@as(?[]const u8, null), cgroupV2Path("0::/../../etc\n"));
 }
 
 test "compose depends_on label" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const deps = try parseDepends(arena.allocator(), "redis:service_started:false,postgres:service_healthy:true, ,:x");
-    try std.testing.expectEqual(@as(usize, 2), deps.len);
-    try std.testing.expectEqualStrings("redis", deps[0].service);
-    try std.testing.expect(!deps[0].healthy);
-    try std.testing.expectEqualStrings("postgres", deps[1].service);
-    try std.testing.expect(deps[1].healthy);
-    try std.testing.expectEqual(@as(usize, 0), (try parseDepends(arena.allocator(), "")).len);
+    const deps = try parseDepends(arena.allocator(), "redis:service_started:false,postgres:service_healthy:true, ,:x,migrate:service_completed_successfully:false:false,odd:service_whatever");
+    try testing.expectEqual(@as(usize, 4), deps.len);
+    try testing.expectEqualStrings("redis", deps[0].service);
+    try testing.expectEqual(Condition.started, deps[0].condition);
+    try testing.expectEqual(Condition.healthy, deps[1].condition);
+    try testing.expectEqual(Condition.completed, deps[2].condition);
+    try testing.expect(!deps[2].required);
+    try testing.expect(deps[1].required);
+    try testing.expectEqual(Condition.healthy, deps[3].condition);
+    try testing.expectEqual(@as(usize, 0), (try parseDepends(arena.allocator(), "")).len);
 }
 
 fn testContainer(name: []const u8, image: []const u8, depends: []const Dep) Container {
-    return .{ .id = name, .name = name, .service = name, .image = image, .state = "exited", .depends = depends };
+    return .{ .id = name, .name = name, .service = name, .image = image, .state = "exited", .depends = depends, .has_health_check = true };
+}
+
+fn testPlan(arena: Allocator, stack: []const Container) PlanError!Plan {
+    var problem: PlanProblem = .{};
+    return plan(arena, stack, false, &problem);
 }
 
 test "data stores first when compose says nothing" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const stack = [_]Container{
         testContainer("rest", "postgrest/postgrest:v14", &.{}),
         testContainer("db", "public.ecr.aws/supabase/postgres:17.6", &.{}),
         testContainer("meta", "supabase/postgres-meta:v0.1", &.{}),
     };
-    const p = try plan(arena.allocator(), &stack);
-    try std.testing.expectEqual(@as(usize, 2), p.waves.len);
-    try std.testing.expectEqualSlices(usize, &.{1}, p.waves[0]);
-    try std.testing.expectEqualSlices(usize, &.{ 0, 2 }, p.waves[1]);
-    try std.testing.expect(p.wait_healthy[1]);
-    try std.testing.expect(!p.wait_healthy[0]);
+    const p = try testPlan(arena.allocator(), &stack);
+    try testing.expectEqual(@as(usize, 2), p.waves.len);
+    try testing.expectEqualSlices(usize, &.{1}, p.waves[0]);
+    try testing.expectEqualSlices(usize, &.{ 0, 2 }, p.waves[1]);
+    try testing.expectEqual(Wait.healthy_if_checked, p.wait[1]);
+    try testing.expectEqual(Wait.none, p.wait[0]);
 }
 
-test "compose depends_on decides the order" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+test "compose depends_on decides the order and the waits" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const stack = [_]Container{
-        testContainer("api", "app", &.{ .{ .service = "postgres", .healthy = true }, .{ .service = "cache", .healthy = false } }),
+        testContainer("api", "app", &.{ .{ .service = "postgres", .condition = .healthy }, .{ .service = "cache", .condition = .started }, .{ .service = "migrate", .condition = .completed } }),
         testContainer("postgres", "postgres:18", &.{}),
         testContainer("cache", "redis:8", &.{}),
-        testContainer("worker", "app", &.{.{ .service = "api", .healthy = false }}),
+        testContainer("worker", "app", &.{.{ .service = "api", .condition = .started }}),
+        testContainer("migrate", "app", &.{.{ .service = "postgres", .condition = .healthy }}),
     };
-    const p = try plan(arena.allocator(), &stack);
-    try std.testing.expectEqual(@as(usize, 3), p.waves.len);
-    try std.testing.expectEqualSlices(usize, &.{ 1, 2 }, p.waves[0]);
-    try std.testing.expectEqualSlices(usize, &.{0}, p.waves[1]);
-    try std.testing.expectEqualSlices(usize, &.{3}, p.waves[2]);
-    try std.testing.expect(p.wait_healthy[1]);
-    try std.testing.expect(!p.wait_healthy[2]);
+    const p = try testPlan(arena.allocator(), &stack);
+    try testing.expectEqual(@as(usize, 4), p.waves.len);
+    try testing.expectEqualSlices(usize, &.{ 1, 2 }, p.waves[0]);
+    try testing.expectEqualSlices(usize, &.{4}, p.waves[1]);
+    try testing.expectEqualSlices(usize, &.{0}, p.waves[2]);
+    try testing.expectEqualSlices(usize, &.{3}, p.waves[3]);
+    try testing.expectEqual(Wait.healthy, p.wait[1]);
+    try testing.expectEqual(Wait.running, p.wait[2]);
+    try testing.expectEqual(Wait.completed, p.wait[4]);
+    try testing.expectEqual(Wait.running, p.wait[0]);
 }
 
-test "a dependency cycle still ends" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+test "problems refuse the start before anything changes" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const stack = [_]Container{
-        testContainer("a", "x", &.{.{ .service = "b", .healthy = false }}),
-        testContainer("b", "x", &.{.{ .service = "a", .healthy = false }}),
+    const a = arena.allocator();
+    var problem: PlanProblem = .{};
+    const cycle = [_]Container{
+        testContainer("a", "x", &.{.{ .service = "b", .condition = .started }}),
+        testContainer("b", "x", &.{.{ .service = "a", .condition = .started }}),
     };
-    const p = try plan(arena.allocator(), &stack);
+    try testing.expectError(error.Unplannable, plan(a, &cycle, false, &problem));
+    try testing.expectEqualStrings("is part of a depends_on cycle", problem.message);
+    const lenient = try plan(a, &cycle, true, &problem);
     var total: usize = 0;
-    for (p.waves) |w| total += w.len;
-    try std.testing.expectEqual(@as(usize, 2), total);
+    for (lenient.waves) |w| total += w.len;
+    try testing.expectEqual(@as(usize, 2), total);
+
+    const missing = [_]Container{testContainer("api", "x", &.{.{ .service = "db", .condition = .started }})};
+    try testing.expectError(error.Unplannable, plan(a, &missing, false, &problem));
+    const optional = [_]Container{testContainer("api", "x", &.{.{ .service = "db", .condition = .started, .required = false }})};
+    _ = try plan(a, &optional, false, &problem);
+
+    var unchecked = testContainer("db", "x", &.{});
+    unchecked.has_health_check = false;
+    const no_check = [_]Container{ testContainer("api", "x", &.{.{ .service = "db", .condition = .healthy }}), unchecked };
+    try testing.expectError(error.Unplannable, plan(a, &no_check, false, &problem));
 }
 
 test "only real data stores count" {
-    try std.testing.expect(testContainer("a", "postgres:18.4-alpine", &.{}).isDataStore());
-    try std.testing.expect(testContainer("a", "public.ecr.aws/supabase/postgres:17.6.1", &.{}).isDataStore());
-    try std.testing.expect(testContainer("a", "redis@sha256:abc", &.{}).isDataStore());
-    try std.testing.expect(!testContainer("a", "public.ecr.aws/supabase/postgres-meta:v0.1", &.{}).isDataStore());
-    try std.testing.expect(!testContainer("a", "kong:2.8", &.{}).isDataStore());
+    try testing.expect(testContainer("a", "postgres:18.4-alpine", &.{}).isDataStore());
+    try testing.expect(testContainer("a", "public.ecr.aws/supabase/postgres:17.6.1", &.{}).isDataStore());
+    try testing.expect(testContainer("a", "redis@sha256:abc", &.{}).isDataStore());
+    try testing.expect(!testContainer("a", "public.ecr.aws/supabase/postgres-meta:v0.1", &.{}).isDataStore());
+    try testing.expect(!testContainer("a", "kong:2.8", &.{}).isDataStore());
 }
 
-test "boot follows the restart policy" {
+test "boot follows the restart policy, and never-started containers do not boot" {
     var c = testContainer("a", "x", &.{});
+    try testing.expectEqual(@as(?bool, null), c.boots());
     c.policy = "always";
-    try std.testing.expect(c.boots());
+    try testing.expectEqual(@as(?bool, false), c.boots());
+    c.started_before = true;
+    try testing.expectEqual(@as(?bool, true), c.boots());
     c.policy = "unless-stopped";
-    try std.testing.expect(!c.boots());
-    c.state = "running";
-    try std.testing.expect(c.boots());
+    try testing.expectEqual(@as(?bool, false), c.boots());
+    c.state = "paused";
+    try testing.expectEqual(@as(?bool, true), c.boots());
     c.policy = "no";
-    try std.testing.expect(!c.boots());
+    try testing.expectEqual(@as(?bool, false), c.boots());
+}
+
+test "names: projects, loose containers and the same name for both" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var cs = [_]Container{ testContainer("shop", "x", &.{}), testContainer("shop-db", "x", &.{}), testContainer("solo", "x", &.{}) };
+    const of = [_]?[]const u8{ null, "shop", null };
+    const snap: Snapshot = .{ .projects = try group(arena.allocator(), &cs, &of) };
+    try testing.expect(!snap.find("shop").?.loose);
+    try testing.expect(snap.find("/shop").?.loose);
+    try testing.expectEqualStrings("/shop", snap.find("/shop").?.ref);
+    try testing.expect(snap.find("solo").?.loose);
+    try testing.expectEqualStrings("solo", snap.find("/solo").?.ref);
+    try testing.expectEqual(@as(?*Project, null), snap.find("/shop-db"));
+    try testing.expectEqual(@as(?*Project, null), snap.find("nope"));
 }

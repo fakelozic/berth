@@ -9,6 +9,7 @@ const actions = @import("actions.zig");
 pub const Buf = struct {
     gpa: Allocator,
     list: std.ArrayList(u8) = .empty,
+    broken: bool = false,
 
     pub fn print(self: *Buf, comptime fmt: []const u8, args: anytype) void {
         self.list.print(self.gpa, fmt, args) catch {};
@@ -18,37 +19,57 @@ pub const Buf = struct {
         self.list.appendSlice(self.gpa, s) catch {};
     }
 
-    /// A JSON string, quotes included.
+    /// A JSON string, quotes included. Bytes that are not UTF-8 become U+FFFD, so the
+    /// output stays valid JSON whatever Docker or a container name holds.
     pub fn json(self: *Buf, s: []const u8) void {
         self.text("\"");
-        for (s) |ch| switch (ch) {
-            '"' => self.text("\\\""),
-            '\\' => self.text("\\\\"),
-            '\n' => self.text("\\n"),
-            '\r' => self.text("\\r"),
-            '\t' => self.text("\\t"),
-            0...8, 11, 12, 14...0x1f, 0x7f => self.print("\\u{x:0>4}", .{ch}),
-            else => self.list.append(self.gpa, ch) catch {},
-        };
+        var i: usize = 0;
+        while (i < s.len) {
+            const ch = s[i];
+            if (ch < 0x80) {
+                switch (ch) {
+                    '"' => self.text("\\\""),
+                    '\\' => self.text("\\\\"),
+                    '\n' => self.text("\\n"),
+                    '\r' => self.text("\\r"),
+                    '\t' => self.text("\\t"),
+                    0...8, 11, 12, 14...0x1f, 0x7f => self.print("\\u{x:0>4}", .{ch}),
+                    else => self.list.append(self.gpa, ch) catch {},
+                }
+                i += 1;
+                continue;
+            }
+            const len = std.unicode.utf8ByteSequenceLength(ch) catch 0;
+            if (len > 0 and i + len <= s.len and std.unicode.utf8ValidateSlice(s[i .. i + len])) {
+                self.text(s[i .. i + len]);
+                i += len;
+            } else {
+                self.text("\\ufffd");
+                i += 1;
+            }
+        }
         self.text("\"");
     }
 
+    /// Writes what is buffered. A failed write is remembered in `broken`, so a script never
+    /// gets exit 0 for output it did not receive.
     pub fn flush(self: *Buf, fd: i32) void {
-        writeAll(fd, self.list.items);
+        if (!writeAll(fd, self.list.items)) self.broken = true;
         self.list.clearRetainingCapacity();
     }
 };
 
-pub fn writeAll(fd: i32, bytes: []const u8) void {
+pub fn writeAll(fd: i32, bytes: []const u8) bool {
     var at: usize = 0;
     while (at < bytes.len) {
         const rc = linux.write(fd, bytes[at..].ptr, bytes.len - at);
         switch (linux.errno(rc)) {
             .SUCCESS => at += rc,
             .INTR, .AGAIN => continue,
-            else => return,
+            else => return false,
         }
     }
+    return true;
 }
 
 /// "480 MB", "12 MB", "0.4 MB", or "-" when unknown.
@@ -65,14 +86,15 @@ pub fn listText(o: *Buf, snap: model.Snapshot) void {
         return;
     }
     var width: usize = "PROJECT".len;
-    for (snap.projects) |p| width = @max(width, p.name.len);
+    for (snap.projects) |p| width = @max(width, p.ref.len);
     width = @min(width, 40);
-    o.print("{s:<[1]}  {2s:<8} {3s:>7} {4s:>8}  {5s}\n", .{ "PROJECT", width, "STATE", "RUNNING", "MEMORY", "BOOT" });
+    o.print("{s:<[1]}  {2s:<8} {3s:>7} {4s:>8}  {5s}\n", .{ "PROJECT", width, "STATE", "UP", "MEMORY", "BOOT" });
     for (snap.projects) |p| {
         var count: [16]u8 = undefined;
         var mem: [16]u8 = undefined;
-        const running = std.fmt.bufPrint(&count, "{d}/{d}", .{ p.runningCount(), p.containers.len }) catch "?";
-        o.print("{s:<[1]}  {2s:<8} {3s:>7} {4s:>8}  {5s}\n", .{ clip(p.name, width), width, p.state(), running, megabytes(&mem, p.memory()), p.boot().word() });
+        const running = std.fmt.bufPrint(&count, "{d}/{d}", .{ p.upCount(), p.containers.len }) catch "?";
+        const memory = if (p.upCount() == 0) "-" else megabytes(&mem, p.memory());
+        o.print("{s:<[1]}  {2s:<8} {3s:>7} {4s:>8}  {5s}\n", .{ clip(p.ref, width), width, p.state(), running, memory, p.boot().word() });
     }
 }
 
@@ -82,7 +104,9 @@ pub fn listJson(o: *Buf, snap: model.Snapshot) void {
         if (i > 0) o.text(",");
         o.text("{\"name\":");
         o.json(p.name);
-        o.print(",\"loose\":{},\"state\":\"{s}\",\"running\":{d},\"total\":{d},\"memory_bytes\":", .{ p.loose, p.state(), p.runningCount(), p.containers.len });
+        o.text(",\"ref\":");
+        o.json(p.ref);
+        o.print(",\"loose\":{},\"state\":\"{s}\",\"up\":{d},\"total\":{d},\"memory_bytes\":", .{ p.loose, p.state(), p.upCount(), p.containers.len });
         if (p.memory()) |m| o.print("{d}", .{m}) else o.text("null");
         o.print(",\"boot\":\"{s}\",\"containers\":[", .{p.boot().word()});
         for (p.containers, 0..) |c, j| {
@@ -98,8 +122,10 @@ pub fn listJson(o: *Buf, snap: model.Snapshot) void {
             o.text(",\"health\":");
             if (c.health) |h| o.json(h) else o.text("null");
             o.text(",\"restart_policy\":");
-            o.json(c.policy);
-            o.print(",\"boot\":{},\"memory_bytes\":", .{c.boots()});
+            if (c.policy) |policy| o.json(policy) else o.text("null");
+            o.text(",\"boot\":");
+            if (c.boots()) |b| o.print("{}", .{b}) else o.text("null");
+            o.text(",\"memory_bytes\":");
             if (c.memory) |m| o.print("{d}", .{m}) else o.text("null");
             o.text("}");
         }
@@ -170,6 +196,14 @@ test "json strings are escaped" {
     defer o.list.deinit(std.testing.allocator);
     o.json("a\"b\\c\n\x01");
     try std.testing.expectEqualStrings("\"a\\\"b\\\\c\\n\\u0001\"", o.list.items);
+}
+
+test "json stays valid for any bytes" {
+    var o: Buf = .{ .gpa = std.testing.allocator };
+    defer o.list.deinit(std.testing.allocator);
+    o.json("caf\xc3\xa9 \xc3 \xff\xe2\x82");
+    try std.testing.expectEqualStrings("\"caf\xc3\xa9 \\ufffd \\ufffd\\ufffd\\ufffd\"", o.list.items);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(o.list.items));
 }
 
 test "megabytes" {

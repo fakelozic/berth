@@ -2,6 +2,7 @@
 //! With no command, in a terminal, it opens the TUI. Everything the TUI does is also a command.
 
 const std = @import("std");
+const linux = std.os.linux;
 const version = @import("build_options").version;
 const docker = @import("docker.zig");
 const model = @import("model.zig");
@@ -13,57 +14,72 @@ pub const usage =
     \\berth - start and stop Docker projects, and choose which start at boot
     \\
     \\Usage:
-    \\  berth                       Open the TUI (in a terminal; otherwise same as list)
-    \\  berth list [--json]         Show every project: state, memory, boot
-    \\  berth start NAME... [--json]   Start projects (data stores first, see ORDER)
+    \\  berth                          Open the TUI (in a terminal; otherwise same as list)
+    \\  berth list [--json]            Every project: state, memory, boot
+    \\  berth start NAME... [--json]   Start projects (order: see ORDER)
     \\  berth stop NAME... [--json]    Stop projects
     \\  berth boot on|off NAME... [--json]
-    \\                              Start, or don't start, these projects at boot
-    \\  berth help                  This text (also -h, --help)
+    \\                                 Let Docker start these projects at boot, or not
+    \\  berth help                     This text (also -h, --help)
     \\  berth --version
     \\
-    \\  NAME is a project name as list shows it. --all instead of names means every
-    \\  project. Several names are done one after another.
+    \\  NAME is a name as list shows it. --all instead of names means every project.
+    \\  Several names are done one after another, in the order given.
     \\
     \\Projects:
     \\  A project is a Docker Compose project (the com.docker.compose.project label,
     \\  which Supabase's CLI sets too). A container outside any project is a project
-    \\  of its own, under its container name.
+    \\  of its own, under its container name. When a Compose project has the same
+    \\  name, list shows that container as /NAME, so every name shown means one
+    \\  thing; /NAME works for any such container. One-off containers from
+    \\  docker compose run are left out.
     \\
     \\Columns:
-    \\  STATE    running (all), partial (some), stopped (none)
-    \\  RUNNING  running containers / all containers
-    \\  MEMORY   memory the running containers really hold (anon + shmem from the
-    \\           cgroup). File cache is left out: the kernel takes it back as needed.
-    \\  BOOT     yes / no / some: will Docker start it when the computer starts.
+    \\  STATE   running (all up), partial (some), stopped (none)
+    \\  UP      containers up (running, paused or restarting) / all containers
+    \\  MEMORY  memory the up containers really hold: anon + shmem from their cgroup
+    \\          (cgroup v2). File cache is left out: the kernel takes it back as
+    \\          needed. "-" when unknown for any of them.
+    \\  BOOT    yes / no / some / unknown: will Docker start it when it starts
     \\
     \\ORDER:
-    \\  start follows Compose depends_on when the project has it. Without it, data
+    \\  start follows Compose depends_on when the project has it: service_started
+    \\  waits until running, service_healthy until healthy, and
+    \\  service_completed_successfully until the job exits with 0. A missing
+    \\  required service, a health wait on a service without a health check, or a
+    \\  cycle refuses the start before anything changes. Without depends_on, data
     \\  stores (postgres, mysql, mariadb, redis, valkey, keydb, mongo images) start
-    \\  first, and the rest start once they are healthy (or running, without a
-    \\  health check; at most 120 s). stop goes in reverse, 10 s grace per container.
+    \\  first and the rest once they are healthy (or running, without a health
+    \\  check). Waits give up after 120 s (10 min for jobs); then the rest is not
+    \\  started. Paused containers are unpaused. stop goes in reverse order, with
+    \\  10 s grace per container before Docker kills it.
     \\
     \\BOOT:
     \\  boot on sets each container's restart policy to always, boot off to no.
-    \\  unless-stopped counts as yes while running: Docker starts it again at boot
-    \\  unless it was stopped. Note: with no, a crashed container stays down.
+    \\  Docker then starts them with itself, all at once: depends_on and health
+    \\  waits do not apply at boot. Docker never starts at boot a container that has
+    \\  not run once, so BOOT says no until it has. unless-stopped counts as yes
+    \\  while up: Docker skips it at boot if it was stopped by hand. With no, Docker
+    \\  also does not restart a container that crashes.
     \\
     \\TUI keys:
-    \\  Up/Down or j/k  move    Enter or Space  start/stop    b  boot on/off
-    \\  r  refresh              q, Esc or Ctrl+C  quit
+    \\  Up/Down or j/k  move    Enter or Space  start, or stop when all are up
+    \\  b  boot on/off          r  refresh      q, Esc or Ctrl+C  quit
     \\
     \\For scripts and AI agents:
-    \\  Use --json. list --json gives {"projects":[{"name","loose","state","running",
+    \\  Use --json. list --json gives {"projects":[{"name","ref","loose","state","up",
     \\  "total","memory_bytes","boot","containers":[{"name","service","image","state",
-    \\  "health","restart_policy","boot","memory_bytes"}]}]}. start, stop and boot
-    \\  give {"ok","results":[{"name","action","ok","changed","already",
-    \\  "elapsed_ms","failures":[{"container","message"}]}]}.
-    \\  Commands never ask questions and never open the TUI unless run bare in a
-    \\  terminal. Starting what runs, or stopping what is stopped, is not an error.
+    \\  "health","restart_policy","boot","memory_bytes"}]}]}; unknown values are
+    \\  null; "ref" is the name to pass to commands. start, stop and boot give {"ok","results":[{"name","action","ok",
+    \\  "changed","already","elapsed_ms","failures":[{"container","message"}]}]}
+    \\  on stdout, failures included; stderr then stays empty. Commands never ask
+    \\  questions. Starting what is up, or stopping what is stopped, is not an error.
     \\
     \\Exit status:
-    \\  0  done    1  something failed (see failures)    2  bad usage or unknown NAME
-    \\  3  Docker unreachable (is it running? are you in the docker group?)
+    \\  0  done
+    \\  1  something failed: see failures (or output could not be written)
+    \\  2  bad usage, or a NAME that is not there; nothing changed
+    \\  3  Docker could not be reached (is it running? are you in the docker group?)
     \\
     \\Environment:
     \\  DOCKER_HOST  unix:///path/to/docker.sock (only Unix sockets)
@@ -77,9 +93,21 @@ pub const usage =
     \\
 ;
 
+/// A bug must not leave the terminal in raw mode: put it back, then report as usual.
+pub const panic = std.debug.FullPanic(struct {
+    fn onPanic(msg: []const u8, address: ?usize) noreturn {
+        tui.restore();
+        std.debug.defaultPanic(msg, address);
+    }
+}.onPanic);
+
 const Exit = enum(u8) { ok = 0, failed = 1, usage = 2, unreachable_docker = 3 };
 
 pub fn main(init: std.process.Init.Minimal) u8 {
+    // A closed pipe on stdout gives a write error (exit 1), never death by SIGPIPE.
+    const ignore: linux.Sigaction = .{ .handler = .{ .handler = linux.SIG.IGN }, .mask = linux.sigemptyset(), .flags = 0 };
+    _ = linux.sigaction(.PIPE, &ignore, null);
+
     var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -96,17 +124,17 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (std.mem.startsWith(u8, kv, "DOCKER_HOST=")) docker_host = kv["DOCKER_HOST=".len..];
         if (std.mem.startsWith(u8, kv, "NO_COLOR=") and kv.len > "NO_COLOR=".len) no_color = true;
     }
-    return @backingInt(run(arena, args.items, docker_host, no_color));
-}
 
-fn run(arena: std.mem.Allocator, args: []const []const u8, docker_host: ?[]const u8, no_color: bool) Exit {
     var o: out.Buf = .{ .gpa = arena };
     var err: out.Buf = .{ .gpa = arena };
-    defer {
-        o.flush(1);
-        err.flush(2);
-    }
+    var exit = run(arena, args.items, docker_host, no_color, &o, &err);
+    o.flush(1);
+    err.flush(2);
+    if (o.broken and exit == .ok) exit = .failed;
+    return @backingInt(exit);
+}
 
+fn run(arena: std.mem.Allocator, args: []const []const u8, docker_host: ?[]const u8, no_color: bool, o: *out.Buf, err: *out.Buf) Exit {
     var json = false;
     var all = false;
     var words: std.ArrayList([]const u8) = .empty;
@@ -146,14 +174,13 @@ fn run(arena: std.mem.Allocator, args: []const []const u8, docker_host: ?[]const
             return .usage;
         }
         if (tui.canRun()) {
-            o.flush(1);
             return switch (tui.run(client, no_color)) {
                 .ok => .ok,
-                .unreachable_docker => unreachableDocker(&err),
+                .unreachable_docker => unreachableDocker(err),
                 .failed => .failed,
             };
         }
-        return list(arena, client, &o, &err, false);
+        return list(arena, client, o, err, false);
     }
 
     if (std.mem.eql(u8, command, "list") or std.mem.eql(u8, command, "ls")) {
@@ -161,10 +188,11 @@ fn run(arena: std.mem.Allocator, args: []const []const u8, docker_host: ?[]const
             err.text("berth: list takes no names. Try berth list --json for details\n");
             return .usage;
         }
-        return list(arena, client, &o, &err, json);
+        return list(arena, client, o, err, json);
     }
 
-    var verb: enum { start, stop, boot_on, boot_off } = undefined;
+    const Verb = enum { start, stop, boot_on, boot_off };
+    var verb: Verb = undefined;
     if (std.mem.eql(u8, command, "start") or std.mem.eql(u8, command, "up")) {
         verb = .start;
     } else if (std.mem.eql(u8, command, "stop") or std.mem.eql(u8, command, "down")) {
@@ -182,7 +210,7 @@ fn run(arena: std.mem.Allocator, args: []const []const u8, docker_host: ?[]const
     }
 
     if (names.len == 0 and !all) {
-        err.print("berth: {s} needs a project name, or --all. berth list shows the names\n", .{command});
+        err.print("berth: {s} needs a name, or --all. berth list shows the names\n", .{command});
         return .usage;
     }
     if (names.len > 0 and all) {
@@ -190,23 +218,23 @@ fn run(arena: std.mem.Allocator, args: []const []const u8, docker_host: ?[]const
         return .usage;
     }
 
-    const snap = model.load(arena, client) catch |e| return loadFailed(&err, e);
+    const snap = model.load(arena, client) catch |e| return loadFailed(err, e);
     var targets: std.ArrayList(*model.Project) = .empty;
     if (all) {
         for (snap.projects) |*p| targets.append(arena, p) catch return .failed;
     } else {
-        var unknown = false;
+        var bad = false;
         for (names) |n| {
             if (snap.find(n)) |p| {
                 targets.append(arena, p) catch return .failed;
             } else {
-                err.print("berth: no project called {s}\n", .{n});
-                unknown = true;
+                err.print("berth: nothing called {s}\n", .{n});
+                bad = true;
             }
         }
-        if (unknown) {
-            err.text("Projects:");
-            for (snap.projects) |p| err.print(" {s}", .{p.name});
+        if (bad) {
+            err.text("Names:");
+            for (snap.projects) |p| err.print(" {s}", .{p.ref});
             err.text("\n");
             return .usage;
         }
@@ -222,7 +250,7 @@ fn run(arena: std.mem.Allocator, args: []const []const u8, docker_host: ?[]const
             .boot_off => actions.boot(arena, client, p.*, false),
         } catch return .failed;
         ok = ok and outcome.ok();
-        const d: out.Done = .{ .name = p.name, .action = switch (verb) {
+        const d: out.Done = .{ .name = p.ref, .action = switch (verb) {
             .start => "start",
             .stop => "stop",
             .boot_on => "boot-on",
@@ -230,12 +258,13 @@ fn run(arena: std.mem.Allocator, args: []const []const u8, docker_host: ?[]const
         }, .outcome = outcome };
         done.append(arena, d) catch return .failed;
         if (!json) {
-            if (outcome.ok()) out.doneText(&o, d) else out.doneText(&err, d);
+            if (outcome.ok()) out.doneText(o, d) else out.doneText(err, d);
             o.flush(1);
             err.flush(2);
         }
+        if (docker.cancel.load(.acquire)) break;
     }
-    if (json) out.doneJson(&o, done.items);
+    if (json) out.doneJson(o, done.items);
     return if (ok) .ok else .failed;
 }
 
@@ -246,21 +275,9 @@ fn list(arena: std.mem.Allocator, client: docker.Client, o: *out.Buf, err: *out.
 }
 
 fn loadFailed(err: *out.Buf, e: docker.Error) Exit {
-    return switch (e) {
-        error.DockerUnreachable => unreachableDocker(err),
-        error.DockerSaidNo => blk: {
-            err.print("berth: Docker said: {s}\n", .{docker.lastMessage()});
-            break :blk .failed;
-        },
-        error.BadReply, error.NoSuchContainer => blk: {
-            err.text("berth: Docker's reply did not make sense\n");
-            break :blk .failed;
-        },
-        error.OutOfMemory => blk: {
-            err.text("berth: out of memory\n");
-            break :blk .failed;
-        },
-    };
+    if (e == error.DockerUnreachable) return unreachableDocker(err);
+    err.print("berth: {s}\n", .{if (e == error.DockerSaidNo) docker.lastMessage() else docker.describe(e)});
+    return .failed;
 }
 
 fn unreachableDocker(err: *out.Buf) Exit {

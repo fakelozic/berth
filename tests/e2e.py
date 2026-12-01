@@ -35,8 +35,10 @@ def cleanup():
         docker("rm", "-f", *names, check=False)
 
 
-def create(name, project, image, *cmd, health=None, retries=1, depends=None, service=None, restart="no"):
+def create(name, project, image, *cmd, health=None, retries=1, depends=None, service=None, restart="no", labels=()):
     args = ["create", "--name", PREFIX + name, "--init", "--restart", restart]
+    for label in labels:
+        args += ["--label", label]
     if project:
         args += ["--label", f"com.docker.compose.project={PREFIX}{project}"]
         args += ["--label", f"com.docker.compose.service={service or name}"]
@@ -56,11 +58,13 @@ def started_at(name):
     return datetime.fromisoformat(text[:26].rstrip("Z") + "+00:00").timestamp()
 
 
-def project(name):
+def project(ref):
+    """A project by its ref: PREFIX + ref, or /PREFIX + ref for a loose namesake."""
+    want = ("/" + PREFIX + ref[1:]) if ref.startswith("/") else PREFIX + ref
     code, out, _ = berth("list", "--json")
     assert code == 0
     for p in json.loads(out)["projects"]:
-        if p["name"] == PREFIX + name:
+        if p["ref"] == want:
             return p
     return None
 
@@ -94,11 +98,27 @@ def setup():
     create("c-app", "c", ALPINE, *SLEEP, service="app")
     # A loose container, with no project.
     create("loose", None, ALPINE, *SLEEP)
+    # A one-off from `docker compose run` in project a: never part of the project.
+    create("a-run-1", "a", ALPINE, *SLEEP, service="app", labels=("com.docker.compose.oneoff=True",))
+    # A loose container named like project d, and project d: a job that must finish first.
+    create("d", None, ALPINE, *SLEEP)
+    create("d-migrate", "d", ALPINE, "sh", "-c", "sleep 1; exit 0", service="migrate", depends="")
+    create("d-api", "d", ALPINE, *SLEEP, service="api", depends="migrate:service_completed_successfully:false")
+    # e: the job fails, so the api must not start.
+    create("e-migrate", "e", ALPINE, "sh", "-c", "exit 3", service="migrate", depends="")
+    create("e-api", "e", ALPINE, *SLEEP, service="api", depends="migrate:service_completed_successfully:false")
+    # f: depends on a service with no container; g: waits for health on a service without a check.
+    create("f-api", "f", ALPINE, *SLEEP, service="api", depends="db:service_started:false")
+    create("g-db", "g", ALPINE, *SLEEP, service="db", depends="")
+    create("g-api", "g", ALPINE, *SLEEP, service="api", depends="db:service_healthy:false")
+    # Never started: boot on must not claim it boots.
+    create("never", None, ALPINE, *SLEEP)
 
 
 def lists_projects_and_loose_containers():
     a = project("a")
     assert a and a["total"] == 2 and not a["loose"] and a["state"] == "stopped", a
+    assert all("run-1" not in c["name"] for c in a["containers"]), "one-off container counted"
     assert {c["service"] for c in a["containers"]} == {"cache", "app"}
     loose = project("loose")
     assert loose and loose["loose"] and loose["total"] == 1, loose
@@ -118,7 +138,7 @@ def start_waits_for_the_data_store():
 
 def memory_is_reported_while_running():
     a = project("a")
-    assert a["state"] == "running" and a["running"] == 2
+    assert a["state"] == "running" and a["up"] == 2
     assert a["memory_bytes"] and a["memory_bytes"] > 0, a
     assert all(c["memory_bytes"] for c in a["containers"])
 
@@ -162,7 +182,9 @@ def boot_on_and_off():
     code, _, _ = berth("boot", "on", PREFIX + "a", PREFIX + "loose")
     assert code == 0
     assert inspect("a-app")["HostConfig"]["RestartPolicy"]["Name"] == "always"
-    assert project("a")["boot"] == "yes" and project("loose")["boot"] == "yes"
+    assert project("a")["boot"] == "yes", "project a has run, so always means it boots"
+    assert inspect("loose")["HostConfig"]["RestartPolicy"]["Name"] == "always"
+    assert project("loose")["boot"] == "no", "never started, so Docker will not start it at boot"
     code, _, _ = berth("boot", "off", PREFIX + "a", PREFIX + "loose")
     assert code == 0
     assert inspect("a-cache")["HostConfig"]["RestartPolicy"]["Name"] == "no"
@@ -222,10 +244,10 @@ def tui_starts_stops_and_restores_the_terminal():
     read_until(b"\x1b[?1049h")
     read_until((PREFIX + "loose").encode())
     # Walk down to the loose container (projects first, then loose ones, all sorted).
-    names = [p["name"] for p in json.loads(berth("list", "--json")[1])["projects"]]
-    for _ in range(names.index(PREFIX + "loose")):
-        os.write(fd, b"j")
-        time.sleep(0.05)
+    names = [p["ref"] for p in json.loads(berth("list", "--json")[1])["projects"]]
+    os.write(fd, b"j" * names.index(PREFIX + "loose"))
+    # Enter only once the highlighted row is the throwaway container: never act on a guess.
+    read_until(b"\x1b[7m > " + (PREFIX + "loose").encode())
     os.write(fd, b"\r")
     read_until(b"Started " + (PREFIX + "loose").encode())
     assert inspect("loose")["State"]["Running"]
@@ -239,13 +261,148 @@ def tui_starts_stops_and_restores_the_terminal():
     assert not inspect("loose")["State"]["Running"]
 
 
+def same_name_project_and_container():
+    d, loose = project("d"), project("/d")
+    assert d and not d["loose"] and loose and loose["loose"], (d, loose)
+    code, out, _ = berth("list")
+    assert "/" + PREFIX + "d " in out, out
+    code, out, err = berth("start", "/" + PREFIX + "d")
+    assert code == 0, (out, err)
+    assert inspect("d")["State"]["Running"] and not inspect("d-api")["State"]["Running"]
+    berth("stop", "/" + PREFIX + "d")
+
+
+def a_job_must_finish_before_the_rest():
+    code, out, err = berth("start", PREFIX + "d", "--json")
+    assert code == 0, (out, err)
+    m = inspect("d-migrate")["State"]
+    assert m["Status"] == "exited" and m["ExitCode"] == 0
+    assert started_at("d-api") - started_at("d-migrate") >= 0.8, "api started before the job finished"
+    berth("stop", PREFIX + "d")
+
+
+def a_failed_job_stops_the_start():
+    code, out, _ = berth("start", PREFIX + "e", "--json")
+    assert code == 1, out
+    r = json.loads(out)["results"][0]
+    assert r["failures"][0]["container"] == PREFIX + "e-migrate" and "error" in r["failures"][0]["message"], r
+    assert not inspect("e-api")["State"]["Running"]
+
+
+def broken_dependencies_change_nothing():
+    for name, word in (("f", "no container"), ("g", "no health check")):
+        code, out, _ = berth("start", PREFIX + name, "--json")
+        assert code == 1, (name, out)
+        r = json.loads(out)["results"][0]
+        assert r["changed"] == 0 and word in r["failures"][0]["message"], (name, r)
+        assert project(name)["state"] == "stopped"
+
+
+def paused_containers_are_stopped_and_unpaused():
+    berth("start", PREFIX + "loose")
+    docker("pause", PREFIX + "loose")
+    code, out, _ = berth("start", PREFIX + "loose", "--json")
+    assert code == 0 and json.loads(out)["results"][0]["changed"] == 1, out
+    assert inspect("loose")["State"]["Status"] == "running"
+    docker("pause", PREFIX + "loose")
+    assert project("loose")["up"] == 1
+    code, _, _ = berth("stop", PREFIX + "loose")
+    assert code == 0 and inspect("loose")["State"]["Status"] == "exited"
+
+
+def never_started_does_not_claim_boot():
+    code, _, _ = berth("boot", "on", PREFIX + "never")
+    assert code == 0 and inspect("never")["HostConfig"]["RestartPolicy"]["Name"] == "always"
+    assert project("never")["boot"] == "no"
+    berth("boot", "off", PREFIX + "never")
+
+
+def output_that_cannot_be_written_is_an_error():
+    r, w = os.pipe()
+    os.close(r)
+    p = subprocess.run([BERTH, "list"], stdout=w, stderr=subprocess.DEVNULL)
+    os.close(w)
+    assert p.returncode == 1, f"closed pipe gave {p.returncode}"
+    with open("/dev/full", "w") as full:
+        p = subprocess.run([BERTH, "list", "--json"], stdout=full, stderr=subprocess.DEVNULL)
+    assert p.returncode == 1, f"full disk gave {p.returncode}"
+
+
+def tui_session(cols, rows):
+    """Starts the TUI on a pty of the given size; returns (pid, fd, read_until)."""
+    import fcntl
+    import struct
+    import termios
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.environ["NO_COLOR"] = "1"
+        os.execv(BERTH, [BERTH])
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    seen = bytearray()
+
+    def read_until(text, timeout=15):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            r, _, _ = select.select([fd], [], [], 0.2)
+            if r:
+                try:
+                    seen.extend(os.read(fd, 65536))
+                except OSError:
+                    break
+            if text in seen:
+                return bytes(seen)
+        raise AssertionError(f"never saw {text!r}")
+    return pid, fd, read_until
+
+
+def tui_small_window_says_so():
+    pid, fd, read_until = tui_session(30, 6)
+    read_until(b"make the window")
+    os.write(fd, b"q")
+    read_until(b"\x1b[?1049l")
+    _, status = os.waitpid(pid, 0)
+    os.close(fd)
+    assert os.waitstatus_to_exitcode(status) == 0
+
+
+def tui_survives_every_window_size():
+    for cols in (20, 45, 46, 47, 50, 60, 80, 120):
+        for rows in (3, 5, 6, 7, 8, 12, 30):
+            pid, fd, read_until = tui_session(cols, rows)
+            screen = read_until(b"\x1b[?1049h")
+            time.sleep(0.25)
+            os.write(fd, b"jjkq")
+            try:
+                screen = read_until(b"\x1b[?1049l", timeout=5)
+            finally:
+                _, status = os.waitpid(pid, 0)
+                os.close(fd)
+            assert b"panic" not in screen, (cols, rows, screen[-600:])
+            assert os.waitstatus_to_exitcode(status) == 0, (cols, rows, os.waitstatus_to_exitcode(status))
+
+
+def tui_sigterm_restores_the_terminal():
+    pid, fd, read_until = tui_session(80, 24)
+    read_until(b"PROJECT")
+    os.kill(pid, 15)
+    screen = read_until(b"\x1b[?1049l")
+    assert b"\x1b[?7h" in screen and b"\x1b[?25h" in screen, "wrap or cursor not restored"
+    _, status = os.waitpid(pid, 0)
+    os.close(fd)
+    assert os.waitstatus_to_exitcode(status) == 0
+
+
 try:
     setup()
     for t in (lists_projects_and_loose_containers, start_waits_for_the_data_store, memory_is_reported_while_running,
               starting_again_is_not_an_error, stop_is_quick_and_complete, compose_depends_on_sets_the_waves,
               an_unhealthy_data_store_stops_the_start, boot_on_and_off, mistakes_exit_2_and_change_nothing,
               unreachable_docker_exits_3, help_is_complete, not_a_terminal_means_list,
-              tui_starts_stops_and_restores_the_terminal):
+              same_name_project_and_container, a_job_must_finish_before_the_rest, a_failed_job_stops_the_start,
+              broken_dependencies_change_nothing, paused_containers_are_stopped_and_unpaused,
+              never_started_does_not_claim_boot, output_that_cannot_be_written_is_an_error,
+              tui_starts_stops_and_restores_the_terminal, tui_small_window_says_so,
+              tui_sigterm_restores_the_terminal, tui_survives_every_window_size):
         test(t)
 finally:
     cleanup()
