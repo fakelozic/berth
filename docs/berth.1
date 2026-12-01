@@ -38,8 +38,8 @@ works for any such container. One-off containers left by
 are not part of any project and are not shown.
 .PP
 .B berth
-talks to the Docker socket directly. It needs no root, only access to the socket (membership
-of the
+talks to the Docker socket directly, in the newest API version the daemon offers (Docker
+Engine 19.03 or later). It needs no root, only access to the socket (membership of the
 .B docker
 group).
 .SH COMMANDS
@@ -134,7 +134,8 @@ Move.
 Start the project, or stop it if every container is up.
 .TP
 .B b
-Boot on, or off if it is already on for every container.
+Boot on, or off when every container's restart policy is already
+.BR always .
 .TP
 .B r
 Reload now. The screen reloads by itself every 2 seconds. The window must be at least 46
@@ -142,6 +143,11 @@ columns by 6 rows.
 .TP
 .BR q ", " Esc ", " Ctrl+C
 Quit.
+.PP
+Enter and
+.B b
+act only on the row highlighted on screen: keys typed after a move and before the screen
+shows the new row do nothing.
 .SH JSON
 .B list \-\-json
 prints

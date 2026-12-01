@@ -145,6 +145,21 @@ pub const Project = struct {
         return "partial";
     }
 
+    /// What stays the same across reloads: a loose container's ID, or a project's name.
+    /// Unlike `ref`, it does not change when a namesake appears.
+    pub fn identity(self: Project) []const u8 {
+        return if (self.loose) self.containers[0].id else self.name;
+    }
+
+    /// Every container's configured restart policy is `policy`.
+    pub fn allPolicies(self: Project, policy: []const u8) bool {
+        for (self.containers) |c| {
+            const p = c.policy orelse return false;
+            if (!std.mem.eql(u8, p, policy)) return false;
+        }
+        return true;
+    }
+
     pub fn same(self: Project, loose: bool, name: []const u8) bool {
         return self.loose == loose and std.mem.eql(u8, self.name, name);
     }
@@ -225,7 +240,7 @@ pub const Inspected = struct {
         Health: ?struct { Status: []const u8 = "" } = null,
     } = .{},
     Config: struct { Healthcheck: ?struct { Test: ?[]const []const u8 = null } = null } = .{},
-    HostConfig: struct { RestartPolicy: struct { Name: []const u8 = "" } = .{} } = .{},
+    HostConfig: ?struct { RestartPolicy: ?struct { Name: ?[]const u8 = null } = null } = null,
 };
 
 pub fn parseInspected(arena: Allocator, body: []const u8) ?Inspected {
@@ -253,7 +268,11 @@ fn inspectAll(arena: Allocator, client: docker.Client, containers: []Container) 
             };
             if (reply.status != 200) continue;
             const info = parseInspected(arena, reply.body) orelse continue;
-            c.policy = if (info.HostConfig.RestartPolicy.Name.len > 0) info.HostConfig.RestartPolicy.Name else "no";
+            // Only what Docker said counts. A reply without the field leaves it unknown, so
+            // boot off can never skip a container whose policy it did not see.
+            if (info.HostConfig) |h| if (h.RestartPolicy) |r| if (r.Name) |name| {
+                c.policy = if (name.len > 0) name else "no";
+            };
             c.started_before = info.State.StartedAt.len > 0 and !std.mem.startsWith(u8, info.State.StartedAt, "0001-");
             c.pid = info.State.Pid;
             if (info.State.Health) |h| c.health = h.Status;
@@ -339,7 +358,7 @@ pub fn readMemory(pid: i32, id: []const u8) ?u64 {
         var text: [4096]u8 = undefined;
         const proc = std.fmt.bufPrintSentinel(&path, "/proc/{d}/cgroup", .{pid}, 0) catch return null;
         if (readFile(proc, &text)) |lines| {
-            if (cgroupV2Path(lines)) |rel| {
+            if (containerCgroup(lines, id)) |rel| {
                 var stat: [512]u8 = undefined;
                 const z = std.fmt.bufPrintSentinel(&stat, "/sys/fs/cgroup{s}/memory.stat", .{rel}, 0) catch return null;
                 var buf: [8192]u8 = undefined;
@@ -361,14 +380,20 @@ pub fn readMemory(pid: i32, id: []const u8) ?u64 {
     return null;
 }
 
-/// The `0::/path` line of /proc/PID/cgroup. Paths with `..` are refused.
-pub fn cgroupV2Path(text: []const u8) ?[]const u8 {
+/// The container's own cgroup from the `0::/path` line of /proc/PID/cgroup: the path up to
+/// and including the part that names the container ID. A PID that does not lead to a cgroup
+/// with this container's ID (another PID namespace, a reused PID) gives null, never someone
+/// else's memory; a process that moved into a child cgroup still counts the whole container.
+pub fn containerCgroup(text: []const u8, id: []const u8) ?[]const u8 {
+    if (id.len < 12) return null;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
         if (!std.mem.startsWith(u8, line, "0::/")) continue;
         const rel = line[3..];
         if (std.mem.indexOf(u8, rel, "..") != null) return null;
-        return rel;
+        const at = std.mem.indexOf(u8, rel, id) orelse return null;
+        const end = std.mem.indexOfScalarPos(u8, rel, at, '/') orelse rel.len;
+        return rel[0..end];
     }
     return null;
 }
@@ -407,9 +432,8 @@ pub fn parseStat(text: []const u8) ?u64 {
     return std.math.add(u64, a, shmem) catch null;
 }
 
-/// What must be true of a container before the next wave starts.
+/// What must be true of a container before one that depends on it starts.
 pub const Wait = enum {
-    none,
     /// Running (not paused, not restarting).
     running,
     /// Its health check says healthy.
@@ -418,18 +442,22 @@ pub const Wait = enum {
     healthy_if_checked,
     /// Exited with code 0.
     completed,
-
-    fn stricter(a: Wait, b: Wait) Wait {
-        return if (@backingInt(b) > @backingInt(a)) b else a;
-    }
 };
 
-/// Start order, as waves. Each wave starts together; then berth waits for what the next waves
-/// lean on.
+/// One dependency edge: container `index` must be as `wait` says.
+pub const Need = struct {
+    index: usize,
+    wait: Wait,
+};
+
+/// Start order, as waves. Each wave starts together, once every container in it has what it
+/// needs, edge by edge: one service waiting for a job to finish never releases another that
+/// waits for the same container to be healthy.
 pub const Plan = struct {
     /// waves[i] lists container indexes.
     waves: [][]usize,
-    wait: []Wait,
+    /// needs[i]: what must hold before container i starts.
+    needs: []const []const Need,
 };
 
 pub const PlanProblem = struct {
@@ -446,10 +474,7 @@ pub const PlanError = error{ Unplannable, OutOfMemory };
 /// With `lenient` (for stop) problems are ignored and every container still gets a wave.
 pub fn plan(arena: Allocator, containers: []const Container, lenient: bool, problem: *PlanProblem) PlanError!Plan {
     const n = containers.len;
-    const wait = try arena.alloc(Wait, n);
-    @memset(wait, .none);
-    // needs[i] = indexes that must be ready before container i starts.
-    const needs = try arena.alloc(std.ArrayList(usize), n);
+    const needs = try arena.alloc(std.ArrayList(Need), n);
     for (needs) |*l| l.* = .empty;
 
     var any_depends = false;
@@ -465,12 +490,11 @@ pub fn plan(arena: Allocator, containers: []const Container, lenient: bool, prob
                     problem.* = .{ .container = c.name, .message = try std.fmt.allocPrint(arena, "waits for {s} to be healthy, but {s} has no health check", .{ d.service, other.name }) };
                     return error.Unplannable;
                 }
-                try needs[i].append(arena, j);
-                wait[j] = wait[j].stricter(switch (d.condition) {
+                try needs[i].append(arena, .{ .index = j, .wait = switch (d.condition) {
                     .started => .running,
                     .healthy => .healthy,
                     .completed => .completed,
-                });
+                } });
             }
             if (!found and d.required and !lenient) {
                 problem.* = .{ .container = c.name, .message = try std.fmt.allocPrint(arena, "needs service {s}, which has no container", .{d.service}) };
@@ -482,11 +506,8 @@ pub fn plan(arena: Allocator, containers: []const Container, lenient: bool, prob
         for (containers) |c| stores += @intFromBool(c.isDataStore());
         if (stores > 0 and stores < n) {
             for (containers, 0..) |c, i| {
-                if (c.isDataStore()) {
-                    wait[i] = .healthy_if_checked;
-                    continue;
-                }
-                for (containers, 0..) |other, j| if (other.isDataStore()) try needs[i].append(arena, j);
+                if (c.isDataStore()) continue;
+                for (containers, 0..) |other, j| if (other.isDataStore()) try needs[i].append(arena, .{ .index = j, .wait = .healthy_if_checked });
             }
         }
     }
@@ -500,8 +521,8 @@ pub fn plan(arena: Allocator, containers: []const Container, lenient: bool, prob
         var wave: std.ArrayList(usize) = .empty;
         for (needs, 0..) |need, i| {
             if (placed[i]) continue;
-            const free = for (need.items) |j| {
-                if (!placed[j]) break false;
+            const free = for (need.items) |d| {
+                if (!placed[d.index]) break false;
             } else true;
             if (free) try wave.append(arena, i);
         }
@@ -520,7 +541,9 @@ pub fn plan(arena: Allocator, containers: []const Container, lenient: bool, prob
         left -= wave.items.len;
         try waves.append(arena, wave.items);
     }
-    return .{ .waves = waves.items, .wait = wait };
+    const frozen = try arena.alloc([]const Need, n);
+    for (frozen, needs) |*f, l| f.* = l.items;
+    return .{ .waves = waves.items, .needs = frozen };
 }
 
 const testing = std.testing;
@@ -532,11 +555,14 @@ test "memory leaves out file cache" {
     try testing.expectEqual(@as(?u64, null), parseStat("anon 18446744073709551615\nshmem 1\n"));
 }
 
-test "cgroup v2 path" {
-    try testing.expectEqualStrings("/system.slice/docker-ab.scope", cgroupV2Path("0::/system.slice/docker-ab.scope\n").?);
-    try testing.expectEqualStrings("/x", cgroupV2Path("12:memory:/old\n0::/x").?);
-    try testing.expectEqual(@as(?[]const u8, null), cgroupV2Path("12:memory:/docker/ab\n"));
-    try testing.expectEqual(@as(?[]const u8, null), cgroupV2Path("0::/../../etc\n"));
+test "the container's own cgroup, and nobody else's" {
+    const id = "4f1e0c2a9b7d0000000000000000000000000000000000000000000000000000";
+    try testing.expectEqualStrings("/system.slice/docker-" ++ id ++ ".scope", containerCgroup("0::/system.slice/docker-" ++ id ++ ".scope\n", id).?);
+    try testing.expectEqualStrings("/custom/" ++ id, containerCgroup("0::/custom/" ++ id ++ "/init.scope\n", id).?);
+    try testing.expectEqual(@as(?[]const u8, null), containerCgroup("0::/user.slice/user-1000.slice/session-2.scope\n", id));
+    try testing.expectEqual(@as(?[]const u8, null), containerCgroup("12:memory:/docker/" ++ id ++ "\n", id));
+    try testing.expectEqual(@as(?[]const u8, null), containerCgroup("0::/../" ++ id ++ "\n", id));
+    try testing.expectEqual(@as(?[]const u8, null), containerCgroup("0::/x\n", "abc"));
 }
 
 test "compose depends_on label" {
@@ -575,8 +601,8 @@ test "data stores first when compose says nothing" {
     try testing.expectEqual(@as(usize, 2), p.waves.len);
     try testing.expectEqualSlices(usize, &.{1}, p.waves[0]);
     try testing.expectEqualSlices(usize, &.{ 0, 2 }, p.waves[1]);
-    try testing.expectEqual(Wait.healthy_if_checked, p.wait[1]);
-    try testing.expectEqual(Wait.none, p.wait[0]);
+    try testing.expectEqual(@as(usize, 0), p.needs[1].len);
+    try testing.expectEqualSlices(Need, &.{.{ .index = 1, .wait = .healthy_if_checked }}, p.needs[0]);
 }
 
 test "compose depends_on decides the order and the waits" {
@@ -595,10 +621,9 @@ test "compose depends_on decides the order and the waits" {
     try testing.expectEqualSlices(usize, &.{4}, p.waves[1]);
     try testing.expectEqualSlices(usize, &.{0}, p.waves[2]);
     try testing.expectEqualSlices(usize, &.{3}, p.waves[3]);
-    try testing.expectEqual(Wait.healthy, p.wait[1]);
-    try testing.expectEqual(Wait.running, p.wait[2]);
-    try testing.expectEqual(Wait.completed, p.wait[4]);
-    try testing.expectEqual(Wait.running, p.wait[0]);
+    try testing.expectEqualSlices(Need, &.{ .{ .index = 1, .wait = .healthy }, .{ .index = 2, .wait = .running }, .{ .index = 4, .wait = .completed } }, p.needs[0]);
+    try testing.expectEqualSlices(Need, &.{.{ .index = 0, .wait = .running }}, p.needs[3]);
+    try testing.expectEqualSlices(Need, &.{.{ .index = 1, .wait = .healthy }}, p.needs[4]);
 }
 
 test "problems refuse the start before anything changes" {

@@ -2,13 +2,23 @@
 
 Run: python3 -I tests/e2e.py zig-out/bin/berth
 Needs the alpine and redis:8.10-alpine images (docker pull them first). Removes what it made.
+
+berth never talks to Docker directly here: every run goes through a small filter on its own
+socket, which shows only berth-e2e-* containers and refuses anything that touches another one.
+So no bug in berth or in these tests can start, stop or change a container you care about.
 """
+import http.client
 import json
 import os
 import pty
+import re
 import select
+import shutil
+import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from datetime import datetime
 
@@ -18,10 +28,109 @@ ALPINE = "alpine:latest"
 REDIS = "redis:8.10-alpine"
 passed = 0
 failed = []
+REAL_HOST = os.environ.get("DOCKER_HOST", "unix:///var/run/docker.sock")
+if not REAL_HOST.startswith("unix://"):
+    sys.exit("e2e: DOCKER_HOST must be a unix:// socket")
+REAL_SOCKET = REAL_HOST[len("unix://"):]
 
 
 def docker(*args, check=True):
-    return subprocess.run(["docker", *args], capture_output=True, text=True, check=check).stdout.strip()
+    env = {**os.environ, "DOCKER_HOST": REAL_HOST}
+    return subprocess.run(["docker", *args], capture_output=True, text=True, check=check, env=env).stdout.strip()
+
+
+class _Upstream(http.client.HTTPConnection):
+    def __init__(self):
+        super().__init__("docker", timeout=180)
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(REAL_SOCKET)
+
+
+def _ask_docker(method, path, body=None, headers=None):
+    conn = _Upstream()
+    try:
+        conn.request(method, path, body=body, headers=headers or {})
+        r = conn.getresponse()
+        return r.status, r.reason, r.getheader("Content-Type", "application/json"), r.read()
+    finally:
+        conn.close()
+
+
+def _ours(item):
+    return any(n.startswith("/" + PREFIX) for n in item.get("Names") or [])
+
+
+def _our_ids():
+    _, _, _, body = _ask_docker("GET", "/containers/json?all=1")
+    return {c["Id"] for c in json.loads(body) if _ours(c)}
+
+
+ALLOWED = re.compile(r"^(?:/v\d+\.\d+)?(/version|/_ping|/containers/json|/containers/([0-9a-f]{64})/(json|start|stop|unpause|update))(?:\?.*)?$")
+refused = []
+
+
+def _serve(conn):
+    """One request, one reply, as berth sends them (Connection: close)."""
+    with conn:
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = conn.recv(65536)
+            if not chunk:
+                return
+            data += chunk
+        head, _, body = data.partition(b"\r\n\r\n")
+        lines = head.decode("latin-1").split("\r\n")
+        method, target, _ = lines[0].split(" ", 2)
+        headers = dict(line.split(": ", 1) for line in lines[1:] if ": " in line)
+        length = int(headers.get("Content-Length", "0"))
+        while len(body) < length:
+            chunk = conn.recv(65536)
+            if not chunk:
+                return
+            body += chunk
+        m = ALLOWED.match(target)
+        ok = bool(m) and (m.group(2) is None or m.group(2) in _our_ids())
+        if ok and m.group(2) is None and m.group(1) != "/containers/json":
+            ok = method == "GET"
+        if ok and m.group(1) == "/containers/json":
+            ok = method == "GET"
+        if not ok:
+            refused.append(f"{method} {target}")
+            reply = b'{"message":"refused by the e2e filter"}'
+            conn.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s" % (len(reply), reply))
+            return
+        fwd = {k: v for k, v in headers.items() if k.lower() == "content-type"}
+        status, reason, ctype, reply = _ask_docker(method, target, body or None, fwd)
+        if m.group(1) == "/containers/json" and status == 200:
+            reply = json.dumps([c for c in json.loads(reply) if _ours(c)]).encode()
+        # Chunked, like Docker's own list replies, so berth's chunked reading is exercised too.
+        out = b"HTTP/1.1 %d %s\r\nContent-Type: %s\r\nTransfer-Encoding: chunked\r\n\r\n" % (status, reason.encode(), ctype.encode())
+        for i in range(0, len(reply), 4096):
+            part = reply[i:i + 4096]
+            out += b"%x\r\n%s\r\n" % (len(part), part)
+        conn.sendall(out + b"0\r\n\r\n")
+
+
+def start_filter():
+    folder = tempfile.mkdtemp(prefix="berth-e2e-")
+    path = os.path.join(folder, "docker.sock")
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(path)
+    server.listen(64)
+
+    def accept():
+        while True:
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            threading.Thread(target=_serve, args=(conn,), daemon=True).start()
+    threading.Thread(target=accept, daemon=True).start()
+    os.environ["DOCKER_HOST"] = "unix://" + path
+    return server, folder
 
 
 def berth(*args, env=None):
@@ -251,8 +360,26 @@ def tui_starts_stops_and_restores_the_terminal():
     os.write(fd, b"\r")
     read_until(b"Started " + (PREFIX + "loose").encode())
     assert inspect("loose")["State"]["Running"]
+    seen = b""
+    read_until(b"\x1b[7m > " + (PREFIX + "loose").encode())
     os.write(fd, b"\r")
     read_until(b"Stopped " + (PREFIX + "loose").encode())
+    # A move and Enter in one burst: the new row was never shown, so Enter must do nothing.
+    seen = b""
+    read_until(b"\x1b[7m > " + (PREFIX + "loose").encode())
+    os.write(fd, b"j\r")
+    read_until(b"\x1b[7m > " + (PREFIX + "never").encode())
+    time.sleep(2.5)
+    assert not inspect("never")["State"]["Running"], "Enter acted on a row that was never shown"
+    # b on a never-run container: sets always, then back to no (BOOT stays no throughout).
+    os.write(fd, b"b")
+    read_until(b"once it has run once")
+    assert inspect("never")["HostConfig"]["RestartPolicy"]["Name"] == "always"
+    seen = b""
+    read_until(b"\x1b[7m > " + (PREFIX + "never").encode())
+    os.write(fd, b"b")
+    read_until(b"won't start at boot")
+    assert inspect("never")["HostConfig"]["RestartPolicy"]["Name"] == "no"
     os.write(fd, b"q")
     read_until(b"\x1b[?1049l")
     _, status = os.waitpid(pid, 0)
@@ -315,6 +442,29 @@ def never_started_does_not_claim_boot():
     assert code == 0 and inspect("never")["HostConfig"]["RestartPolicy"]["Name"] == "always"
     assert project("never")["boot"] == "no"
     berth("boot", "off", PREFIX + "never")
+
+
+def only_throwaway_containers_are_visible():
+    code, out, _ = berth("list", "--json")
+    assert code == 0
+    for p in json.loads(out)["projects"]:
+        assert p["ref"].lstrip("/").startswith(PREFIX), p["ref"]
+    # The filter itself refuses another container's id outright.
+    conn = _FilterConn()
+    try:
+        conn.request("POST", "/containers/" + "0" * 64 + "/start")
+        assert conn.getresponse().status == 403
+    finally:
+        conn.close()
+
+
+class _FilterConn(http.client.HTTPConnection):
+    def __init__(self):
+        super().__init__("docker", timeout=10)
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(os.environ["DOCKER_HOST"][len("unix://"):])
 
 
 def output_that_cannot_be_written_is_an_error():
@@ -392,6 +542,7 @@ def tui_sigterm_restores_the_terminal():
     assert os.waitstatus_to_exitcode(status) == 0
 
 
+server, folder = start_filter()
 try:
     setup()
     for t in (lists_projects_and_loose_containers, start_waits_for_the_data_store, memory_is_reported_while_running,
@@ -402,10 +553,18 @@ try:
               broken_dependencies_change_nothing, paused_containers_are_stopped_and_unpaused,
               never_started_does_not_claim_boot, output_that_cannot_be_written_is_an_error,
               tui_starts_stops_and_restores_the_terminal, tui_small_window_says_so,
-              tui_sigterm_restores_the_terminal, tui_survives_every_window_size):
+              tui_sigterm_restores_the_terminal, tui_survives_every_window_size,
+              only_throwaway_containers_are_visible):
         test(t)
 finally:
     cleanup()
+    server.close()
+    shutil.rmtree(folder, ignore_errors=True)
+
+unexpected = [r for r in refused if "0000000000000000" not in r]
+if unexpected:
+    failed.append("filter_refusals")
+    print("FAIL  berth asked for something outside the throwaway containers:", unexpected)
 
 print(f"{passed}/{passed + len(failed)} passed")
 sys.exit(1 if failed else 0)

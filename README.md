@@ -21,7 +21,7 @@ Start and stop your Docker projects, and choose which start when the computer st
 - **Projects**: Docker Compose projects (the Supabase CLI's too). A container outside any project is its own project. One-off `docker compose run` containers are left out.
 - **Real memory**: what the containers hold, from their cgroups. File cache is left out, so it is less than `docker stats` shows, and closer to the truth.
 - **Start order**: Compose `depends_on` with its conditions (started, healthy, completed successfully), checked before anything changes; otherwise data stores first, and the rest once they are healthy.
-- **Boot on/off**: sets the restart policy, so a project you rarely use stops taking memory from the moment you log in. (At boot Docker starts everything at once; it does not wait on health checks.)
+- **Boot on/off**: sets the restart policy, so a project you rarely use stops taking memory from the moment you log in. (At boot Docker starts everything at once, without health-check waits, and only containers that have run at least once.)
 - **Fast**: talks to the Docker socket directly. One static 500 KB program, about 20 ms and 1.5 MB per command; no Docker CLI, no root.
 
 ## Use
@@ -45,7 +45,7 @@ Needs Linux, Docker, and [Zig](https://ziglang.org) 0.17.1 to build.
 scripts/install.sh        # builds, then copies berth to ~/.local/bin and the man page to ~/.local/share/man
 ```
 
-You need access to the Docker socket (the `docker` group).
+You need Docker Engine 19.03 or later and access to its socket (the `docker` group).
 
 ## Check
 
@@ -53,6 +53,8 @@ You need access to the Docker socket (the `docker` group).
 zig build test                            # unit tests
 python3 -I tests/e2e.py zig-out/bin/berth # against real Docker, on throwaway berth-e2e-* containers it removes
 ```
+
+The end-to-end tests reach Docker only through a filter that shows and allows nothing but their own `berth-e2e-*` containers, so they cannot touch yours.
 
 ## Licence
 

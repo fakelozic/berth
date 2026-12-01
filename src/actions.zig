@@ -37,6 +37,7 @@ pub const Verb = enum { start, stop };
 const Request = enum { start, unpause, stop, none };
 
 pub fn run(arena: Allocator, client: docker.Client, project: model.Project, verb: Verb) Allocator.Error!Outcome {
+    if (docker.cancelled()) return cancelledOutcome(arena, project);
     const began = docker.now();
     var out: Outcome = .{};
     var failures: std.ArrayList(Failure) = .empty;
@@ -50,21 +51,29 @@ pub fn run(arena: Allocator, client: docker.Client, project: model.Project, verb
         },
     };
     const count = p.waves.len;
+    // Conditions already seen true, so a container many others lean on is checked once.
+    var met: std.ArrayList(model.Need) = .empty;
     var w: usize = 0;
     while (w < count) : (w += 1) {
         // Stop goes in reverse: what depends on something stops before it.
         const wave = p.waves[if (verb == .start) w else count - 1 - w];
-        try batch(arena, client, project.containers, wave, verb, &out, &failures);
-        if (failures.items.len > 0) break;
-        if (verb == .stop or w + 1 == count) continue;
-        for (wave) |i| {
-            if (p.wait[i] == .none) continue;
-            const c = project.containers[i];
-            waitFor(client, c, p.wait[i]) catch |e| {
-                try failures.append(arena, .{ .container = c.name, .message = try std.fmt.allocPrint(arena, "{s}, so the rest was not started", .{whyNotReady(e)}) });
-                break;
+        if (verb == .start) {
+            for (wave) |i| for (p.needs[i]) |need| {
+                if (failures.items.len > 0) break;
+                const seen = for (met.items) |m| {
+                    if (m.index == need.index and m.wait == need.wait) break true;
+                } else false;
+                if (seen) continue;
+                const c = project.containers[need.index];
+                waitFor(client, c, need.wait) catch |e| {
+                    try failures.append(arena, .{ .container = c.name, .message = try std.fmt.allocPrint(arena, "{s}, so the rest was not started", .{whyNotReady(e)}) });
+                    break;
+                };
+                try met.append(arena, need);
             };
+            if (failures.items.len > 0) break;
         }
+        try batch(arena, client, project.containers, wave, verb, &out, &failures);
         if (failures.items.len > 0) break;
     }
     out.failures = failures.items;
@@ -81,7 +90,7 @@ fn requestFor(c: model.Container, verb: Verb) Request {
 
 fn batch(arena: Allocator, client: docker.Client, containers: []const model.Container, wave: []const usize, verb: Verb, out: *Outcome, failures: *std.ArrayList(Failure)) Allocator.Error!void {
     var start: usize = 0;
-    while (start < wave.len) : (start += docker.max_in_flight) {
+    while (start < wave.len and !docker.cancelled()) : (start += docker.max_in_flight) {
         const part = wave[start..@min(start + docker.max_in_flight, wave.len)];
         const open = try docker.Batch.init(arena, part.len);
         defer open.closeRest();
@@ -100,6 +109,9 @@ fn batch(arena: Allocator, client: docker.Client, containers: []const model.Cont
             } catch unreachable;
             open.fds[k] = client.send("POST", path, null) catch |e| {
                 try failures.append(arena, .{ .container = c.name, .message = docker.describe(e) });
+                // Cancelled: send nothing more. Already sent requests are still read below,
+                // so the report says what Docker did with them.
+                if (e == error.Cancelled) break;
                 continue;
             };
         }
@@ -144,7 +156,10 @@ fn waitFor(client: docker.Client, c: model.Container, want: model.Wait) WaitErro
     while (true) {
         _ = poll_arena.reset(.retain_capacity);
         const a = poll_arena.allocator();
-        const reply = client.call(a, "GET", path, null, docker.timeout.quick) catch |e| switch (e) {
+        // Each check gets only the time that is left, so the deadline holds.
+        const left = @max(deadline -| docker.now(), 1);
+        const reply = client.call(a, "GET", path, null, @min(left, docker.timeout.quick)) catch |e| switch (e) {
+            error.TimedOut => return error.TimedOut,
             error.Cancelled => return error.Cancelled,
             else => return error.Unreachable,
         };
@@ -153,7 +168,6 @@ fn waitFor(client: docker.Client, c: model.Container, want: model.Wait) WaitErro
         const s = info.State;
         const running = s.Running and !s.Paused and !s.Restarting;
         switch (want) {
-            .none => return,
             .completed => {
                 if (std.mem.eql(u8, s.Status, "exited")) return if (s.ExitCode == 0) {} else error.Failed;
                 if (std.mem.eql(u8, s.Status, "dead")) return error.Failed;
@@ -173,14 +187,21 @@ fn waitFor(client: docker.Client, c: model.Container, want: model.Wait) WaitErro
             },
         }
         if (docker.now() >= deadline) return error.TimedOut;
-        if (docker.cancel.load(.acquire)) return error.Cancelled;
-        sleepMs(250);
+        if (docker.cancelled()) return error.Cancelled;
+        sleepMs(@min(250, deadline -| docker.now()));
     }
 }
 
 /// Sets every container's restart policy: `always` lets Docker start it at boot, `no` never.
 /// A policy berth could not read is always written, so "already" is only ever said when true.
+fn cancelledOutcome(arena: Allocator, project: model.Project) Allocator.Error!Outcome {
+    const f = try arena.alloc(Failure, 1);
+    f[0] = .{ .container = project.ref, .message = "cancelled before anything was sent" };
+    return .{ .failures = f };
+}
+
 pub fn boot(arena: Allocator, client: docker.Client, project: model.Project, on: bool) Allocator.Error!Outcome {
+    if (docker.cancelled()) return cancelledOutcome(arena, project);
     const began = docker.now();
     var out: Outcome = .{};
     var failures: std.ArrayList(Failure) = .empty;
@@ -188,7 +209,7 @@ pub fn boot(arena: Allocator, client: docker.Client, project: model.Project, on:
     const want = if (on) "always" else "no";
     const cs = project.containers;
     var start: usize = 0;
-    while (start < cs.len) : (start += docker.max_in_flight) {
+    while (start < cs.len and !docker.cancelled()) : (start += docker.max_in_flight) {
         const part = cs[start..@min(start + docker.max_in_flight, cs.len)];
         const open = try docker.Batch.init(arena, part.len);
         defer open.closeRest();
@@ -201,6 +222,7 @@ pub fn boot(arena: Allocator, client: docker.Client, project: model.Project, on:
             const path = std.fmt.bufPrint(&target, "/containers/{s}/update", .{c.id}) catch unreachable;
             open.fds[k] = client.send("POST", path, body) catch |e| {
                 try failures.append(arena, .{ .container = c.name, .message = docker.describe(e) });
+                if (e == error.Cancelled) break;
                 continue;
             };
         }
@@ -225,7 +247,7 @@ pub fn boot(arena: Allocator, client: docker.Client, project: model.Project, on:
 pub fn sleepMs(ms: u64) void {
     var ts: linux.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * 1_000_000) };
     while (linux.errno(linux.nanosleep(&ts, &ts)) == .INTR) {
-        if (docker.cancel.load(.acquire)) return;
+        if (docker.cancelled()) return;
     }
 }
 

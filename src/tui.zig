@@ -50,17 +50,42 @@ pub fn restore() void {
     _ = linux.tcsetattr(0, .NOW, &saved);
 }
 
+/// A project's identity, copied out of the snapshot so it survives reloads.
+const Key = struct {
+    loose: bool = false,
+    text: [256]u8 = undefined,
+    len: usize = 0,
+
+    fn of(p: model.Project) Key {
+        var k: Key = .{ .loose = p.loose };
+        const id = p.identity();
+        k.len = @min(id.len, k.text.len);
+        @memcpy(k.text[0..k.len], id[0..k.len]);
+        return k;
+    }
+
+    fn is(self: *const Key, p: model.Project) bool {
+        return self.loose == p.loose and std.mem.eql(u8, self.text[0..self.len], p.identity());
+    }
+
+    fn same(self: *const Key, other: *const Key) bool {
+        return self.loose == other.loose and std.mem.eql(u8, self.text[0..self.len], other.text[0..other.len]);
+    }
+};
+
 const Screen = struct {
     gpa: std.mem.Allocator,
     client: docker.Client,
     color: bool,
     arena: std.heap.ArenaAllocator,
     snap: ?model.Snapshot = null,
-    /// The selected project's `ref`, which is unique, so the cursor stays on the same project
-    /// when the list changes, and never lands on a namesake.
-    selected_ref: [256]u8 = undefined,
-    selected_len: usize = 0,
+    /// The selected project's identity (a loose container's ID, or a project's name), so the
+    /// cursor stays on the same thing when the list changes, even when a namesake appears.
+    selected_key: Key = .{},
     selected: usize = 0,
+    /// What the highlighted row was at the last full draw. Enter and b act only when the
+    /// selection is still exactly that: never on a row the person has not seen highlighted.
+    shown_key: ?Key = null,
     top: usize = 0,
     message: [256]u8 = undefined,
     message_len: usize = 0,
@@ -99,8 +124,7 @@ const Screen = struct {
             self.selected = 0;
             return;
         }
-        const want = self.selected_ref[0..self.selected_len];
-        for (list, 0..) |p, i| if (std.mem.eql(u8, p.ref, want)) {
+        for (list, 0..) |p, i| if (self.selected_key.is(p)) {
             self.selected = i;
             return;
         };
@@ -111,10 +135,15 @@ const Screen = struct {
     fn remember(self: *Screen) void {
         const list = self.projects();
         if (list.len == 0) return;
-        const ref = list[self.selected].ref;
-        const n = @min(ref.len, self.selected_ref.len);
-        @memcpy(self.selected_ref[0..n], ref[0..n]);
-        self.selected_len = n;
+        self.selected_key = Key.of(list[self.selected]);
+    }
+
+    /// The selection is the row that was highlighted on screen at the last full draw.
+    fn targetSeen(self: *Screen) bool {
+        const shown = self.shown_key orelse return false;
+        const list = self.projects();
+        if (list.len == 0) return false;
+        return shown.is(list[self.selected]) and shown.same(&self.selected_key);
     }
 
     fn move(self: *Screen, down: bool) void {
@@ -139,8 +168,8 @@ const Screen = struct {
     }
 
     fn act(self: *Screen, what: enum { toggle, boot }) void {
+        if (!self.targetSeen()) return;
         const list = self.projects();
-        if (list.len == 0) return;
         const p = list[self.selected];
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
@@ -157,14 +186,24 @@ const Screen = struct {
                 self.report(p.ref, if (start) "Started" else "Stopped", outcome);
             },
             .boot => {
-                const on_now = p.boot() != .yes;
+                // Toggle what is configured, not what is predicted: a container that never ran
+                // shows BOOT no even with always, and must still be able to go back to no.
+                const on_now = !p.allPolicies("always");
                 const outcome = actions.boot(a, self.client, p, on_now) catch {
                     self.say("Out of memory", true);
                     return;
                 };
-                if (outcome.ok()) {
-                    self.sayf(false, "{s} {s} start at boot", .{ p.ref, if (on_now) "will" else "won't" });
-                } else self.report(p.ref, "Boot change for", outcome);
+                var all_ran = true;
+                for (p.containers) |c| all_ran = all_ran and c.started_before;
+                if (!outcome.ok()) {
+                    self.report(p.ref, "Boot change for", outcome);
+                } else if (!on_now) {
+                    self.sayf(false, "{s} won't start at boot", .{p.ref});
+                } else if (all_ran) {
+                    self.sayf(false, "{s} will start at boot", .{p.ref});
+                } else {
+                    self.sayf(false, "{s} set to start at boot, once it has run once", .{p.ref});
+                }
             },
         }
         // Keys pressed while it worked would act on a screen the person has not seen yet.
@@ -181,12 +220,12 @@ const Screen = struct {
         }
     }
 
-    /// One screen line, cut to the window (wrap is off, so the cut is only for tidiness).
+    /// One screen line, cut to the window by what is visible: colour codes take no columns.
     fn line(self: *Screen, width: usize, comptime fmt: []const u8, args: anytype) void {
         var buf: [1024]u8 = undefined;
         const text = std.fmt.bufPrint(&buf, fmt, args) catch buf[0..];
-        self.frame.text(out.clip(text, width));
-        self.frame.text("\x1b[K\r\n");
+        self.frame.text(out.clipVisible(text, width));
+        self.frame.text("\x1b[0m\x1b[K\r\n");
     }
 
     fn draw(self: *Screen) void {
@@ -196,6 +235,7 @@ const Screen = struct {
         const o = &self.frame;
         o.text("\x1b[H");
         if (width < min_width or height < min_height) {
+            self.shown_key = null;
             var note: [64]u8 = undefined;
             o.text(out.clip(std.fmt.bufPrint(&note, "berth: make the window bigger ({d}x{d}). q quits", .{ min_width, min_height }) catch "", width));
             o.text("\x1b[K\x1b[J");
@@ -207,13 +247,16 @@ const Screen = struct {
         // Title: name on the left, totals on the right.
         var up: usize = 0;
         var memory: u64 = 0;
+        var partial = false;
         for (list) |p| {
             up += @intFromBool(p.upCount() > 0);
-            memory += p.memory() orelse 0;
+            if (p.upCount() == 0) continue;
+            if (p.memory()) |m| memory += m else partial = true;
         }
         var mem_buf: [16]u8 = undefined;
         var right_buf: [64]u8 = undefined;
-        const right = std.fmt.bufPrint(&right_buf, "{d} of {d} running  {s}", .{ up, list.len, out.megabytes(&mem_buf, memory) }) catch "";
+        // When the kernel would not say for some project, the sum is a floor, and says so.
+        const right = std.fmt.bufPrint(&right_buf, "{d} of {d} running  {s}{s}", .{ up, list.len, if (partial) "at least " else "", out.megabytes(&mem_buf, memory) }) catch "";
         o.print(" {s}berth{s}", .{ self.on("\x1b[1m"), self.off() });
         pad(o, width -| (6 + right.len + 1));
         o.print("{s}{s}{s}\x1b[K\r\n\x1b[K\r\n", .{ self.on("\x1b[2m"), right, self.off() });
@@ -290,6 +333,8 @@ const Screen = struct {
         const keys = if (width >= 64) " \u{2191}\u{2193} move   enter start/stop   b boot on/off   r refresh   q quit" else " \u{2191}\u{2193} enter b r q";
         o.print("{s}{s}{s}\x1b[K", .{ self.on("\x1b[2m"), keys, self.off() });
         o.flush(1);
+        // Only now has the person seen which row is highlighted.
+        self.shown_key = if (list.len > 0) Key.of(list[self.selected]) else null;
     }
 };
 
@@ -359,8 +404,16 @@ pub fn run(client: docker.Client, no_color: bool) Result {
                 const key = nextKey(buf[0..n], &at);
                 switch (key) {
                     .quit => break :loop,
-                    .up => screen.move(false),
-                    .down => screen.move(true),
+                    // The new row is not on screen until the next draw; until then Enter and b
+                    // have no target the person has seen.
+                    .up => {
+                        screen.move(false);
+                        screen.shown_key = null;
+                    },
+                    .down => {
+                        screen.move(true);
+                        screen.shown_key = null;
+                    },
                     .toggle => {
                         screen.act(.toggle);
                         // The rest of this burst was typed before the result showed.
@@ -383,11 +436,11 @@ pub fn run(client: docker.Client, no_color: bool) Result {
     return .ok;
 }
 
-const Key = enum { quit, up, down, toggle, boot, refresh, none };
+const Press = enum { quit, up, down, toggle, boot, refresh, none };
 
 /// Reads one key from `bytes` at `at` and moves past it. Arrow keys are three bytes; Esc on
 /// its own (nothing after it in the same read) quits.
-fn nextKey(bytes: []const u8, at: *usize) Key {
+fn nextKey(bytes: []const u8, at: *usize) Press {
     const rest = bytes[at.*..];
     if (rest.len == 0) return .none;
     if (rest[0] == 0x1b) {
@@ -422,7 +475,7 @@ fn nextKey(bytes: []const u8, at: *usize) Key {
     };
 }
 
-fn keysOf(bytes: []const u8, into: []Key) []Key {
+fn keysOf(bytes: []const u8, into: []Press) []Press {
     var at: usize = 0;
     var n: usize = 0;
     while (at < bytes.len and n < into.len) : (n += 1) into[n] = nextKey(bytes, &at);
@@ -430,12 +483,12 @@ fn keysOf(bytes: []const u8, into: []Key) []Key {
 }
 
 test "keys, one at a time and in bursts" {
-    var buf: [16]Key = undefined;
-    try std.testing.expectEqualSlices(Key, &.{.quit}, keysOf("\x1b", &buf));
-    try std.testing.expectEqualSlices(Key, &.{ .down, .down, .toggle }, keysOf("jj\r", &buf));
-    try std.testing.expectEqualSlices(Key, &.{ .up, .down, .quit }, keysOf("\x1b[A\x1bOBq", &buf));
-    try std.testing.expectEqualSlices(Key, &.{ .none, .down }, keysOf("\x1b[3~j", &buf));
-    try std.testing.expectEqualSlices(Key, &.{ .none, .boot }, keysOf("\x1b[Cb", &buf));
-    try std.testing.expectEqualSlices(Key, &.{.quit}, keysOf("\x03", &buf));
-    try std.testing.expectEqualSlices(Key, &.{}, keysOf("", &buf));
+    var buf: [16]Press = undefined;
+    try std.testing.expectEqualSlices(Press, &.{.quit}, keysOf("\x1b", &buf));
+    try std.testing.expectEqualSlices(Press, &.{ .down, .down, .toggle }, keysOf("jj\r", &buf));
+    try std.testing.expectEqualSlices(Press, &.{ .up, .down, .quit }, keysOf("\x1b[A\x1bOBq", &buf));
+    try std.testing.expectEqualSlices(Press, &.{ .none, .down }, keysOf("\x1b[3~j", &buf));
+    try std.testing.expectEqualSlices(Press, &.{ .none, .boot }, keysOf("\x1b[Cb", &buf));
+    try std.testing.expectEqualSlices(Press, &.{.quit}, keysOf("\x03", &buf));
+    try std.testing.expectEqualSlices(Press, &.{}, keysOf("", &buf));
 }

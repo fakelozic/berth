@@ -86,15 +86,15 @@ pub fn listText(o: *Buf, snap: model.Snapshot) void {
         return;
     }
     var width: usize = "PROJECT".len;
+    // Names are never cut: they are what commands take.
     for (snap.projects) |p| width = @max(width, p.ref.len);
-    width = @min(width, 40);
     o.print("{s:<[1]}  {2s:<8} {3s:>7} {4s:>8}  {5s}\n", .{ "PROJECT", width, "STATE", "UP", "MEMORY", "BOOT" });
     for (snap.projects) |p| {
         var count: [16]u8 = undefined;
         var mem: [16]u8 = undefined;
         const running = std.fmt.bufPrint(&count, "{d}/{d}", .{ p.upCount(), p.containers.len }) catch "?";
         const memory = if (p.upCount() == 0) "-" else megabytes(&mem, p.memory());
-        o.print("{s:<[1]}  {2s:<8} {3s:>7} {4s:>8}  {5s}\n", .{ clip(p.ref, width), width, p.state(), running, memory, p.boot().word() });
+        o.print("{s:<[1]}  {2s:<8} {3s:>7} {4s:>8}  {5s}\n", .{ p.ref, width, p.state(), running, memory, p.boot().word() });
     }
 }
 
@@ -187,6 +187,26 @@ pub fn doneJson(o: *Buf, all: []const Done) void {
     o.text("]}\n");
 }
 
+/// The longest start of `s` that shows at most `cols` characters: escape sequences take no
+/// columns, and a UTF-8 character counts once and is never cut.
+pub fn clipVisible(s: []const u8, cols: usize) []const u8 {
+    var i: usize = 0;
+    var shown: usize = 0;
+    while (i < s.len) {
+        if (s[i] == 0x1b and i + 1 < s.len and s[i + 1] == '[') {
+            var j = i + 2;
+            while (j < s.len and !(s[j] >= 0x40 and s[j] <= 0x7e)) j += 1;
+            i = @min(j + 1, s.len);
+            continue;
+        }
+        if (shown == cols) break;
+        const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        i = @min(i + len, s.len);
+        shown += 1;
+    }
+    return s[0..i];
+}
+
 pub fn clip(s: []const u8, n: usize) []const u8 {
     return if (s.len <= n) s else s[0..n];
 }
@@ -204,6 +224,14 @@ test "json stays valid for any bytes" {
     o.json("caf\xc3\xa9 \xc3 \xff\xe2\x82");
     try std.testing.expectEqualStrings("\"caf\xc3\xa9 \\ufffd \\ufffd\\ufffd\\ufffd\"", o.list.items);
     try std.testing.expect(std.unicode.utf8ValidateSlice(o.list.items));
+}
+
+test "clipping counts what shows" {
+    try std.testing.expectEqualStrings("\x1b[2m   BOOT\x1b[0m", clipVisible("\x1b[2m   BOOT\x1b[0m", 7));
+    try std.testing.expectEqualStrings("\x1b[2m   BO", clipVisible("\x1b[2m   BOOT\x1b[0m", 5));
+    try std.testing.expectEqualStrings("ab", clipVisible("abc", 2));
+    try std.testing.expectEqualStrings("\u{2191}\u{2193}", clipVisible("\u{2191}\u{2193} move", 2));
+    try std.testing.expectEqualStrings("", clipVisible("abc", 0));
 }
 
 test "megabytes" {

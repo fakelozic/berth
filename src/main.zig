@@ -163,7 +163,7 @@ fn run(arena: std.mem.Allocator, args: []const []const u8, docker_host: ?[]const
         return .ok;
     }
 
-    const client = docker.Client.init(docker_host) catch {
+    var client = docker.Client.init(docker_host) catch {
         err.text("berth: DOCKER_HOST must be unix:///path/to/socket; other hosts are not supported\n");
         return .usage;
     };
@@ -173,6 +173,7 @@ fn run(arena: std.mem.Allocator, args: []const []const u8, docker_host: ?[]const
             err.text("berth: --json and --all go with a command. Try berth --help\n");
             return .usage;
         }
+        client.negotiate(arena) catch |e| return loadFailed(err, e);
         if (tui.canRun()) {
             return switch (tui.run(client, no_color)) {
                 .ok => .ok,
@@ -188,6 +189,7 @@ fn run(arena: std.mem.Allocator, args: []const []const u8, docker_host: ?[]const
             err.text("berth: list takes no names. Try berth list --json for details\n");
             return .usage;
         }
+        client.negotiate(arena) catch |e| return loadFailed(err, e);
         return list(arena, client, o, err, json);
     }
 
@@ -218,6 +220,7 @@ fn run(arena: std.mem.Allocator, args: []const []const u8, docker_host: ?[]const
         return .usage;
     }
 
+    client.negotiate(arena) catch |e| return loadFailed(err, e);
     const snap = model.load(arena, client) catch |e| return loadFailed(err, e);
     var targets: std.ArrayList(*model.Project) = .empty;
     if (all) {
