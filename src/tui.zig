@@ -49,6 +49,8 @@ var raw_mode: linux.termios = undefined;
 fn ctrlCSignals(on: bool) void {
     var mode = raw_mode;
     mode.lflag.ISIG = on;
+    // Ctrl+C whatever the terminal had it set to (stty intr may have moved or removed it).
+    mode.cc[@backingInt(linux.V.INTR)] = 3;
     mode.cc[@backingInt(linux.V.QUIT)] = 0;
     mode.cc[@backingInt(linux.V.SUSP)] = 0;
     _ = linux.tcsetattr(0, .NOW, &mode);
@@ -103,6 +105,9 @@ const Screen = struct {
     /// the person has not seen highlighted.
     shown_key: ?Key = null,
     shown_size: [2]u16 = .{ 0, 0 },
+    /// Set by each reload: input that came in meanwhile was typed at the old screen, so it is
+    /// read (moves count, actions do not) before the new data is drawn.
+    stale: bool = false,
     top: usize = 0,
     message: [256]u8 = undefined,
     message_len: usize = 0,
@@ -122,6 +127,7 @@ const Screen = struct {
     fn reload(self: *Screen) void {
         // Whatever was drawn showed the old data: nothing acts until the new data is shown.
         self.forgetShown();
+        self.stale = true;
         _ = self.arena.reset(.retain_capacity);
         self.snap = model.load(self.arena.allocator(), self.client) catch |e| blk: {
             self.reachable = e != error.DockerUnreachable;
@@ -458,16 +464,25 @@ pub fn run(client: docker.Client, no_color: bool) Result {
         // find no row the person has seen and do nothing.
         var moved = false;
         while (true) {
+            if (quit_signal.load(.acquire)) break :loop;
+            // After a move or a reload, whatever is already waiting is read before the next draw.
+            const catch_up = moved or screen.stale;
             var fds = [_]linux.pollfd{.{ .fd = 0, .events = linux.POLL.IN, .revents = 0 }};
-            const wait: i32 = if (have > 0) 50 else if (moved) 0 else @intCast(@min(reload_ms, reload_ms -| (docker.now() - screen.loaded_at)) + 1);
+            const wait: i32 = if (have > 0) 50 else if (catch_up) 0 else @intCast(@min(reload_ms, reload_ms -| (docker.now() - screen.loaded_at)) + 1);
             const ready = linux.poll(&fds, 1, wait);
             if (linux.errno(ready) != .SUCCESS or ready == 0) {
-                if (have == 0) break;
-                // The rest never came: Esc alone quits; a cut-off sequence is dropped.
-                const lone_esc = have == 1;
-                have = 0;
-                if (lone_esc) break :loop;
-                if (moved) break;
+                if (have > 0) {
+                    // The rest never came: Esc alone quits; a cut-off sequence is dropped.
+                    const lone_esc = have == 1;
+                    have = 0;
+                    if (lone_esc) break :loop;
+                    continue;
+                }
+                if (catch_up) {
+                    screen.stale = false;
+                    break;
+                }
+                if (docker.now() - screen.loaded_at >= reload_ms) screen.reload();
                 continue;
             }
             if (fds[0].revents & (linux.POLL.HUP | linux.POLL.ERR) != 0) break :loop;
@@ -513,12 +528,12 @@ pub fn run(client: docker.Client, no_color: bool) Result {
             }
             if (acted) {
                 have = 0;
+                screen.stale = false;
                 break;
             }
             if (have > 0) continue;
-            if (!moved) break;
+            if (!moved and !screen.stale) break;
         }
-        if (docker.now() - screen.loaded_at >= reload_ms) screen.reload();
     }
     return .ok;
 }
@@ -543,6 +558,12 @@ fn nextKey(bytes: []const u8, at: *usize) Press {
             };
         }
         if (rest[1] == '[') {
+            // The Linux console's F1 to F5: ESC [ [ and one letter.
+            if (rest.len >= 3 and rest[2] == '[') {
+                if (rest.len < 4) return .incomplete;
+                at.* += 4;
+                return .none;
+            }
             // CSI: parameter and intermediate bytes, then one final byte (@ to ~).
             var j: usize = 2;
             while (j < rest.len and !(rest[j] >= 0x40 and rest[j] <= 0x7e)) : (j += 1) {
@@ -596,6 +617,9 @@ test "keys, one at a time and in bursts" {
     try std.testing.expectEqualSlices(Press, &.{.incomplete}, keysOf("\x1bO", &buf));
     try std.testing.expectEqualSlices(Press, &.{ .none, .toggle }, keysOf("\x1bb\r", &buf));
     try std.testing.expectEqualSlices(Press, &.{ .none, .down }, keysOf("\x1b[1;5Bj", &buf));
+    // Linux console F2 is ESC [ [ B: one key, never b.
+    try std.testing.expectEqualSlices(Press, &.{ .none, .down }, keysOf("\x1b[[Bj", &buf));
+    try std.testing.expectEqualSlices(Press, &.{.incomplete}, keysOf("\x1b[[", &buf));
     try std.testing.expectEqualSlices(Press, &.{ .down, .down, .toggle }, keysOf("jj\r", &buf));
     try std.testing.expectEqualSlices(Press, &.{ .up, .down, .quit }, keysOf("\x1b[A\x1bOBq", &buf));
     try std.testing.expectEqualSlices(Press, &.{ .none, .down }, keysOf("\x1b[3~j", &buf));

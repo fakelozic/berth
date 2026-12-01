@@ -156,16 +156,15 @@ fn dispatch(arena: Allocator, client: docker.Client, cs: []const model.Container
         defer open.closeRest();
         for (part, 0..) |i, k| {
             _ = poll_arena.reset(.retain_capacity);
-            const still = for (p.needs[i]) |need| {
-                switch (check(client, poll_arena.allocator(), cs[need.index], need.wait, until[i].?)) {
-                    .met => {},
-                    .waiting => break false,
-                    .failed => |e| {
-                        try failures.append(arena, .{ .container = cs[need.index].name, .message = try std.fmt.allocPrint(arena, "{s}, so the rest was not started", .{whyNotReady(e)}) });
-                        break false;
-                    },
-                }
-            } else true;
+            const look = try checkAll(poll_arena.allocator(), client, cs, p.needs[i], until[i].?);
+            const still = switch (look.result) {
+                .met => true,
+                .waiting => false,
+                .failed => |e| blk: {
+                    try failures.append(arena, .{ .container = cs[look.index].name, .message = try std.fmt.allocPrint(arena, "{s}, so the rest was not started", .{whyNotReady(e)}) });
+                    break :blk false;
+                },
+            };
             if (failures.items.len > 0) break;
             if (!still) continue;
             sent[i] = true;
@@ -262,16 +261,55 @@ fn whyNotReady(e: WaitError) []const u8 {
 
 const Check = union(enum) { met, waiting, failed: WaitError };
 
+fn inspectPath(buf: []u8, c: model.Container) []const u8 {
+    // IDs are checked when loaded, so this always fits.
+    return std.fmt.bufPrint(buf, "/containers/{s}/json", .{c.id}) catch unreachable;
+}
+
+fn waitError(e: docker.Error) WaitError {
+    return switch (e) {
+        error.TimedOut => error.TimedOut,
+        error.Cancelled => error.Cancelled,
+        else => error.Unreachable,
+    };
+}
+
 /// Asks Docker once whether container `c` is as `want` says. The call gets only the time
 /// left before `deadline`, so a slow Docker cannot stretch the wait.
 fn check(client: docker.Client, a: Allocator, c: model.Container, want: model.Wait, deadline: u64) Check {
     var target: [128]u8 = undefined;
-    const path = std.fmt.bufPrint(&target, "/containers/{s}/json", .{c.id}) catch unreachable;
-    const reply = client.callBy(a, "GET", path, null, @min(deadline, docker.now() + docker.timeout.quick)) catch |e| return .{ .failed = switch (e) {
-        error.TimedOut => error.TimedOut,
-        error.Cancelled => error.Cancelled,
-        else => error.Unreachable,
-    } };
+    const reply = client.callBy(a, "GET", inspectPath(&target, c), null, @min(deadline, docker.now() + docker.timeout.quick)) catch |e|
+        return .{ .failed = waitError(e) };
+    return judge(a, reply, want);
+}
+
+/// Asks about everything in `needs` at the same moment (all requests out, then all replies
+/// read), so no answer is older than the slowest reply. The first not met says which.
+fn checkAll(a: Allocator, client: docker.Client, cs: []const model.Container, needs: []const model.Need, deadline: u64) Allocator.Error!struct { result: Check, index: usize } {
+    const by = @min(deadline, docker.now() + docker.timeout.quick);
+    const open = try docker.Batch.init(a, needs.len);
+    defer open.closeRest();
+    for (needs, 0..) |need, k| {
+        var target: [128]u8 = undefined;
+        open.fds[k] = client.sendBy("GET", inspectPath(&target, cs[need.index]), null, by) catch |e|
+            return .{ .result = .{ .failed = waitError(e) }, .index = need.index };
+    }
+    var first_waiting: ?usize = null;
+    for (needs, 0..) |need, k| {
+        const reply = client.finishBy(a, open.take(k).?, by) catch |e|
+            return .{ .result = .{ .failed = waitError(e) }, .index = need.index };
+        switch (judge(a, reply, need.wait)) {
+            .met => {},
+            .waiting => first_waiting = first_waiting orelse need.index,
+            .failed => |e| return .{ .result = .{ .failed = e }, .index = need.index },
+        }
+    }
+    if (first_waiting) |i| return .{ .result = .waiting, .index = i };
+    return .{ .result = .met, .index = 0 };
+}
+
+/// What one inspect reply says about `want`.
+fn judge(a: Allocator, reply: docker.Reply, want: model.Wait) Check {
     if (reply.status != 200) return .{ .failed = error.Unreachable };
     const info = model.parseInspected(a, reply.body) orelse return .{ .failed = error.Unreachable };
     const s = info.State;
