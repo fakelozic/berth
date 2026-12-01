@@ -187,36 +187,52 @@ pub fn doneJson(o: *Buf, all: []const Done) void {
     o.text("]}\n");
 }
 
-/// Terminal columns a character takes: 0 for combining marks and zero-width characters,
-/// 2 for East Asian wide and full-width characters and most emoji, otherwise 1.
+const widths = @import("width.zig");
+
+fn inTable(table: []const [2]u21, cp: u21) bool {
+    var lo: usize = 0;
+    var hi: usize = table.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (cp < table[mid][0]) hi = mid else if (cp > table[mid][1]) lo = mid + 1 else return true;
+    }
+    return false;
+}
+
+/// Terminal columns a character takes, from the Unicode tables in width.zig: 0 for marks and
+/// format characters, 2 for East Asian wide and full-width ones (most emoji), otherwise 1.
 pub fn cellWidth(cp: u21) u2 {
     if (cp < 0x300) return 1;
-    if ((cp >= 0x300 and cp <= 0x36f) or (cp >= 0x200b and cp <= 0x200f) or (cp >= 0xfe00 and cp <= 0xfe0f) or
-        (cp >= 0x1ab0 and cp <= 0x1aff) or (cp >= 0x20d0 and cp <= 0x20ff) or (cp >= 0xe0100 and cp <= 0xe01ef)) return 0;
-    if ((cp >= 0x1100 and cp <= 0x115f) or (cp >= 0x2e80 and cp <= 0x303e) or (cp >= 0x3041 and cp <= 0x33ff) or
-        (cp >= 0x3400 and cp <= 0x4dbf) or (cp >= 0x4e00 and cp <= 0x9fff) or (cp >= 0xa000 and cp <= 0xa4cf) or
-        (cp >= 0xac00 and cp <= 0xd7a3) or (cp >= 0xf900 and cp <= 0xfaff) or (cp >= 0xfe30 and cp <= 0xfe4f) or
-        (cp >= 0xff00 and cp <= 0xff60) or (cp >= 0xffe0 and cp <= 0xffe6) or (cp >= 0x1f300 and cp <= 0x1f64f) or
-        (cp >= 0x1f900 and cp <= 0x1f9ff) or (cp >= 0x20000 and cp <= 0x3fffd)) return 2;
+    if (inTable(&widths.zero, cp)) return 0;
+    if (inTable(&widths.wide, cp)) return 2;
     return 1;
 }
 
 /// The longest start of `s` that fits in `cols` terminal columns, and the columns it takes.
 /// Escape sequences take none; a character is never cut, nor a wide one let past the edge.
-pub fn fit(s: []const u8, cols: usize) struct { text: []const u8, cells: usize } {
+/// Also at most `max_bytes` long, so a name of a few columns but many marks cannot overflow
+/// whatever buffer it is printed into.
+pub const Fit = struct { text: []const u8, cells: usize };
+
+pub fn fit(s: []const u8, cols: usize) Fit {
+    return fitBytes(s, cols, std.math.maxInt(usize));
+}
+
+pub fn fitBytes(s: []const u8, cols: usize, max_bytes: usize) Fit {
     var i: usize = 0;
     var shown: usize = 0;
     while (i < s.len) {
         if (s[i] == 0x1b and i + 1 < s.len and s[i + 1] == '[') {
             var j = i + 2;
             while (j < s.len and !(s[j] >= 0x40 and s[j] <= 0x7e)) j += 1;
+            if (@min(j + 1, s.len) > max_bytes) break;
             i = @min(j + 1, s.len);
             continue;
         }
         const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
         const end = @min(i + len, s.len);
         const w: usize = if (len == 1 or end - i != len) 1 else cellWidth(std.unicode.utf8Decode(s[i..end]) catch 0xfffd);
-        if (shown + w > cols) break;
+        if (shown + w > cols or end > max_bytes) break;
         shown += w;
         i = end;
     }
@@ -252,6 +268,14 @@ test "clipping counts what shows" {
     try std.testing.expectEqualStrings("a\u{754c}", clipVisible("a\u{754c}\u{754c}", 4));
     try std.testing.expectEqual(@as(usize, 3), fit("a\u{754c}\u{754c}", 4).cells);
     try std.testing.expectEqual(@as(usize, 2), fit("e\u{301}x", 2).cells);
+    try std.testing.expectEqual(@as(usize, 2), fit("\u{231b}", 5).cells);
+    try std.testing.expectEqual(@as(usize, 1), fit("\u{628}\u{650}", 5).cells);
+    // Many marks on one letter: one column, but cut by bytes.
+    var marks: [1 + 2 * 300]u8 = undefined;
+    marks[0] = 'a';
+    for (0..300) |k| @memcpy(marks[1 + 2 * k ..][0..2], "\u{301}");
+    const r = fitBytes(&marks, 10, 100);
+    try std.testing.expect(r.text.len <= 100 and r.cells == 1);
 }
 
 test "megabytes" {

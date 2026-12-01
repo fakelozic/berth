@@ -67,7 +67,7 @@ pub const usage =
     \\TUI keys:
     \\  Up/Down or j/k  move    Enter or Space  start, or stop when running
     \\  x  stop                 b  boot on/off (off when every policy is always)
-    \\  r  refresh              q, Esc or Ctrl+C  quit
+    \\  r  refresh              q, Esc or Ctrl+C  quit (Ctrl+C mid-action cancels it)
     \\  Keys act only on the row shown highlighted: not on keys typed in the same
     \\  burst as a move, nor after the window changed size.
     \\

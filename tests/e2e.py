@@ -12,6 +12,7 @@ import json
 import os
 import pty
 import re
+import secrets
 import select
 import shutil
 import socket
@@ -23,7 +24,8 @@ import time
 from datetime import datetime
 
 BERTH = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/berth")
-PREFIX = "berth-e2e-"
+# Unique per run, so two runs (or a leftover of an old one) never share a name.
+PREFIX = f"berth-e2e-{secrets.token_hex(3)}-"
 ALPINE = "alpine:latest"
 REDIS = "redis:8.10-alpine"
 passed = 0
@@ -61,6 +63,14 @@ def _ask_docker(method, path, body=None, headers=None):
 
 # Full IDs of the containers this run created. Nothing else is ever listed, changed or removed.
 CREATED = set()
+ID = {}
+
+
+def cid(name):
+    """The full ID of a container this run created, checked with Docker before any use."""
+    full = ID[name]
+    assert is_ours(full), f"{name} is no longer the container this run created"
+    return full
 
 
 def _own_name(name):
@@ -82,9 +92,9 @@ def is_ours(cid):
 
 
 def remove_ours(ids):
-    for cid in ids:
-        if is_ours(cid):
-            docker("rm", "-f", cid, check=False)
+    for full in ids:
+        if is_ours(full):
+            docker("rm", "-f", full, check=False)
 
 
 ALLOWED = re.compile(r"^(?:/v\d+\.\d+)?(/version|/_ping|/containers/json|/containers/([0-9a-f]{64})/(json|start|stop|unpause|update))(?:\?.*)?$")
@@ -158,16 +168,10 @@ def berth(*args, env=None):
 
 
 def cleanup():
-    """Removes what this run created, and leftovers of an earlier run: by full ID, and only
-    after Docker confirms that ID is a container whose own name starts with the prefix."""
+    """Removes what this run created, by full ID, each confirmed with Docker first. Nothing
+    else: not even an old run's leftovers, which `docker ps -a --filter name=^berth-e2e-`
+    shows, to be looked at and removed by hand."""
     remove_ours(list(CREATED))
-    leftovers = docker("ps", "-a", "--no-trunc", "--filter", f"name=^{PREFIX}", "--format", "{{.ID}}", check=False).split()
-    for cid in leftovers:
-        if not re.fullmatch(r"[0-9a-f]{64}", cid):
-            continue
-        info = (json.loads(docker("inspect", "--type", "container", cid, check=False) or "[]") or [{}])[0]
-        if info.get("Id") == cid and _own_name(info.get("Name", "")):
-            docker("rm", "-f", cid, check=False)
 
 
 def create(name, project, image, *cmd, health=None, retries=1, depends=None, service=None, restart="no", labels=()):
@@ -181,13 +185,14 @@ def create(name, project, image, *cmd, health=None, retries=1, depends=None, ser
         args += ["--label", f"com.docker.compose.depends_on={depends}"]
     if health:
         args += ["--health-cmd", health, "--health-interval", "1s", "--health-retries", str(retries), "--health-start-period", "0s"]
-    cid = docker(*args, image, *cmd)
-    assert re.fullmatch(r"[0-9a-f]{64}", cid), cid
-    CREATED.add(cid)
+    full = docker(*args, image, *cmd)
+    assert re.fullmatch(r"[0-9a-f]{64}", full), full
+    CREATED.add(full)
+    ID[name] = full
 
 
 def inspect(name):
-    return json.loads(docker("inspect", PREFIX + name))[0]
+    return json.loads(docker("inspect", "--type", "container", cid(name)))[0]
 
 
 def started_at(name):
@@ -490,11 +495,11 @@ def broken_dependencies_change_nothing():
 
 def paused_containers_are_stopped_and_unpaused():
     berth("start", PREFIX + "loose")
-    docker("pause", PREFIX + "loose")
+    docker("pause", cid("loose"))
     code, out, _ = berth("start", PREFIX + "loose", "--json")
     assert code == 0 and json.loads(out)["results"][0]["changed"] == 1, out
     assert inspect("loose")["State"]["Status"] == "running"
-    docker("pause", PREFIX + "loose")
+    docker("pause", cid("loose"))
     assert project("loose")["up"] == 1
     code, _, _ = berth("stop", PREFIX + "loose")
     assert code == 0 and inspect("loose")["State"]["Status"] == "exited"
@@ -615,6 +620,54 @@ def tui_does_not_act_after_a_resize():
     assert os.waitstatus_to_exitcode(status) == 0
 
 
+def tui_never_acts_on_a_guess():
+    pid, fd, read_until = tui_session(100, 30)
+    read_until((PREFIX + "never").encode())
+    names = [p["ref"] for p in json.loads(berth("list", "--json")[1])["projects"]]
+    os.write(fd, b"j" * names.index(PREFIX + "loose"))
+    read_until(b"\x1b[7m > " + (PREFIX + "loose").encode())
+    time.sleep(0.3)
+    # Refresh and Enter at once: the new data was not shown yet, so Enter does nothing.
+    os.write(fd, b"r\r")
+    time.sleep(1.5)
+    assert not inspect("loose")["State"]["Running"], "Enter acted on data not yet shown"
+    # A Down arrow cut in two reads: a move, never the b (boot) key.
+    policy = inspect("never")["HostConfig"]["RestartPolicy"]["Name"]
+    os.write(fd, b"\x1b[")
+    time.sleep(0.01)
+    os.write(fd, b"B")
+    read_until(b"\x1b[7m > " + (PREFIX + "never").encode())
+    time.sleep(1)
+    assert inspect("never")["HostConfig"]["RestartPolicy"]["Name"] == policy, "a split arrow changed boot"
+    os.write(fd, b"q")
+    read_until(b"\x1b[?1049l")
+    _, status = os.waitpid(pid, 0)
+    os.close(fd)
+    assert os.waitstatus_to_exitcode(status) == 0
+
+
+def tui_ctrl_c_cancels_a_start():
+    berth("stop", PREFIX + "b")
+    pid, fd, read_until = tui_session(100, 30)
+    read_until((PREFIX + "b").encode())
+    names = [p["ref"] for p in json.loads(berth("list", "--json")[1])["projects"]]
+    os.write(fd, b"j" * names.index(PREFIX + "b"))
+    read_until(b"\x1b[7m > " + (PREFIX + "b").encode())
+    time.sleep(0.3)
+    os.write(fd, b"\r")
+    read_until(b"Starting " + (PREFIX + "b").encode())
+    time.sleep(0.3)
+    os.write(fd, b"\x03")
+    screen = read_until(b"\x1b[?1049l", timeout=10)
+    assert b"\x1b[?25h" in screen
+    _, status = os.waitpid(pid, 0)
+    os.close(fd)
+    assert os.waitstatus_to_exitcode(status) == 0
+    # The db takes 2 s to get healthy; Ctrl+C came first, so the rest never started.
+    assert not inspect("b-worker")["State"]["Running"], "Ctrl+C did not cancel the start"
+    berth("stop", PREFIX + "b")
+
+
 def tui_sigterm_restores_the_terminal():
     pid, fd, read_until = tui_session(80, 24)
     read_until(b"PROJECT")
@@ -638,6 +691,7 @@ try:
               broken_dependencies_change_nothing, paused_containers_are_stopped_and_unpaused,
               never_started_does_not_claim_boot, output_that_cannot_be_written_is_an_error,
               tui_starts_stops_and_restores_the_terminal, tui_small_window_says_so, tui_does_not_act_after_a_resize,
+              tui_never_acts_on_a_guess, tui_ctrl_c_cancels_a_start,
               tui_sigterm_restores_the_terminal, tui_survives_every_window_size,
               only_throwaway_containers_are_visible):
         test(t)

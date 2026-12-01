@@ -41,6 +41,18 @@ const min_height = 6;
 /// Whether the terminal is in raw mode on the alternate screen, and how it was before.
 var active = std.atomic.Value(bool).init(false);
 var saved: linux.termios = undefined;
+/// The TUI's terminal mode, kept so an action can let Ctrl+C through as a signal and back.
+var raw_mode: linux.termios = undefined;
+
+/// While an action runs, Ctrl+C is a signal again, so it cancels at once instead of waiting
+/// in the input (where the flush after the action would drop it). Ctrl+\ and Ctrl+Z stay off.
+fn ctrlCSignals(on: bool) void {
+    var mode = raw_mode;
+    mode.lflag.ISIG = on;
+    mode.cc[@backingInt(linux.V.QUIT)] = 0;
+    mode.cc[@backingInt(linux.V.SUSP)] = 0;
+    _ = linux.tcsetattr(0, .NOW, &mode);
+}
 
 /// Puts the terminal back: used on every normal exit and by the panic handler, so even a bug
 /// never leaves the shell in raw mode on the alternate screen.
@@ -108,6 +120,8 @@ const Screen = struct {
     }
 
     fn reload(self: *Screen) void {
+        // Whatever was drawn showed the old data: nothing acts until the new data is shown.
+        self.forgetShown();
         _ = self.arena.reset(.retain_capacity);
         self.snap = model.load(self.arena.allocator(), self.client) catch |e| blk: {
             self.reachable = e != error.DockerUnreachable;
@@ -208,6 +222,8 @@ const Screen = struct {
                 }
                 self.sayf(false, "{s} {s}...", .{ if (start) "Starting" else "Stopping", p.ref });
                 self.draw();
+                ctrlCSignals(true);
+                defer ctrlCSignals(false);
                 const outcome = actions.run(a, self.client, p, if (start) .start else .stop) catch {
                     self.say("Out of memory", true);
                     return;
@@ -218,6 +234,8 @@ const Screen = struct {
                 // Toggle what is configured, not what is predicted: a container that never ran
                 // shows BOOT no even with always, and must still be able to go back to no.
                 const on_now = !p.allPolicies("always");
+                ctrlCSignals(true);
+                defer ctrlCSignals(false);
                 const outcome = actions.boot(a, self.client, p, on_now) catch {
                     self.say("Out of memory", true);
                     return;
@@ -310,6 +328,7 @@ const Screen = struct {
             self.line(width, "   No containers yet. Create them with docker compose up or docker run.", .{});
             used += 1;
         }
+        var highlighted = false;
         var i = self.top;
         while (i < list.len and used < room) : (i += 1) {
             const p = list[i];
@@ -321,11 +340,12 @@ const Screen = struct {
             const state = p.state();
             const tint = if (here) "" else if (std.mem.eql(u8, state, "running")) self.on("\x1b[32m") else if (std.mem.eql(u8, state, "partial")) self.on("\x1b[33m") else self.on("\x1b[2m");
             var row: [512]u8 = undefined;
-            const label = out.fit(p.ref, name_w);
+            const label = out.fitBytes(p.ref, name_w, 192);
             var gap: [256]u8 = @splat(' ');
             const text = std.fmt.bufPrint(&row, "{s}{s}{s}  {s}{s:<8}{s} {s:>7} {s:>8}  {s:<7}", .{
                 if (here) " > " else "   ", label.text, gap[0..@min(gap.len, name_w - label.cells)], tint, state, if (here) "" else self.off(), count, memory_text, p.boot().word(),
             }) catch "";
+            if (here and text.len > 0) highlighted = true;
             o.text(if (here) "\x1b[7m" else "");
             o.text(text);
             if (here) pad(o, width -| (fixed_cols + name_w));
@@ -367,7 +387,8 @@ const Screen = struct {
         o.print("{s}{s}{s}\x1b[K", .{ self.on("\x1b[2m"), keys, self.off() });
         o.flush(1);
         // Only now has the person seen which row is highlighted.
-        setKey(self.gpa, &self.shown_key, if (list.len > 0) list[self.selected] else null);
+        // Only if the highlighted row really was drawn.
+        setKey(self.gpa, &self.shown_key, if (highlighted) list[self.selected] else null);
         self.shown_size = size;
     }
 };
@@ -417,12 +438,19 @@ pub fn run(client: docker.Client, no_color: bool) Result {
     raw.iflag.IXON = false;
     raw.cc[@backingInt(linux.V.MIN)] = 1;
     raw.cc[@backingInt(linux.V.TIME)] = 0;
+    raw.cc[@backingInt(linux.V.QUIT)] = 0;
+    raw.cc[@backingInt(linux.V.SUSP)] = 0;
+    raw_mode = raw;
     if (linux.errno(linux.tcsetattr(0, .NOW, &raw)) != .SUCCESS) return .failed;
     // Alternate screen, cursor hidden, line wrap off; `restore` undoes all of it.
     active.store(true, .release);
     defer restore();
     _ = out.writeAll(1, "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J");
 
+    // Input is kept across reads only for the start of a key that was cut in two (an arrow's
+    // ESC [ in one read, its letter in the next).
+    var buf: [256]u8 = undefined;
+    var have: usize = 0;
     loop: while (!quit_signal.load(.acquire)) {
         screen.draw();
         // Keys typed in one go are one burst, however the terminal splits them: after a move,
@@ -431,18 +459,32 @@ pub fn run(client: docker.Client, no_color: bool) Result {
         var moved = false;
         while (true) {
             var fds = [_]linux.pollfd{.{ .fd = 0, .events = linux.POLL.IN, .revents = 0 }};
-            const wait: i32 = if (moved) 0 else @intCast(@min(reload_ms, reload_ms -| (docker.now() - screen.loaded_at)) + 1);
+            const wait: i32 = if (have > 0) 50 else if (moved) 0 else @intCast(@min(reload_ms, reload_ms -| (docker.now() - screen.loaded_at)) + 1);
             const ready = linux.poll(&fds, 1, wait);
-            if (linux.errno(ready) != .SUCCESS or ready == 0) break;
+            if (linux.errno(ready) != .SUCCESS or ready == 0) {
+                if (have == 0) break;
+                // The rest never came: Esc alone quits; a cut-off sequence is dropped.
+                const lone_esc = have == 1;
+                have = 0;
+                if (lone_esc) break :loop;
+                if (moved) break;
+                continue;
+            }
             if (fds[0].revents & (linux.POLL.HUP | linux.POLL.ERR) != 0) break :loop;
-            var buf: [64]u8 = undefined;
-            const n = linux.read(0, &buf, buf.len);
+            const n = linux.read(0, buf[have..].ptr, buf.len - have);
             if (linux.errno(n) != .SUCCESS or n == 0) break :loop;
+            const total = have + n;
+            have = 0;
             var acted = false;
             var at: usize = 0;
-            while (at < n and !acted) {
-                const key = nextKey(buf[0..n], &at);
+            while (at < total and !acted) {
+                const key = nextKey(buf[0..total], &at);
                 switch (key) {
+                    .incomplete => {
+                        have = total - at;
+                        std.mem.copyForwards(u8, buf[0..have], buf[at..total]);
+                        break;
+                    },
                     .quit => break :loop,
                     .up, .down => {
                         screen.move(key == .down);
@@ -469,14 +511,19 @@ pub fn run(client: docker.Client, no_color: bool) Result {
                     .none => {},
                 }
             }
-            if (acted or !moved) break;
+            if (acted) {
+                have = 0;
+                break;
+            }
+            if (have > 0) continue;
+            if (!moved) break;
         }
         if (docker.now() - screen.loaded_at >= reload_ms) screen.reload();
     }
     return .ok;
 }
 
-const Press = enum { quit, up, down, toggle, stop, boot, refresh, none };
+const Press = enum { quit, up, down, toggle, stop, boot, refresh, none, incomplete };
 
 /// Reads one key from `bytes` at `at` and moves past it. Arrow keys are three bytes; Esc on
 /// its own (nothing after it in the same read) quits.
@@ -484,23 +531,38 @@ fn nextKey(bytes: []const u8, at: *usize) Press {
     const rest = bytes[at.*..];
     if (rest.len == 0) return .none;
     if (rest[0] == 0x1b) {
-        if (rest.len == 1) {
-            at.* += 1;
-            return .quit;
-        }
-        if (rest.len >= 3 and (rest[1] == '[' or rest[1] == 'O')) {
+        // Esc alone, or the start of a sequence whose rest may be in the next read.
+        if (rest.len == 1) return .incomplete;
+        if (rest[1] == 'O') {
+            if (rest.len < 3) return .incomplete;
             at.* += 3;
             return switch (rest[2]) {
                 'A' => .up,
                 'B' => .down,
-                else => blk: {
-                    // Longer sequences (F-keys, Delete) end with a letter or ~: skip them whole.
-                    while (at.* < bytes.len and !std.ascii.isAlphabetic(bytes[at.* - 1]) and bytes[at.* - 1] != '~') at.* += 1;
-                    break :blk .none;
-                },
+                else => .none,
             };
         }
-        at.* += 1;
+        if (rest[1] == '[') {
+            // CSI: parameter and intermediate bytes, then one final byte (@ to ~).
+            var j: usize = 2;
+            while (j < rest.len and !(rest[j] >= 0x40 and rest[j] <= 0x7e)) : (j += 1) {
+                if (j > 32) {
+                    // Not a key anyone types: drop what is here.
+                    at.* += rest.len;
+                    return .none;
+                }
+            }
+            if (j == rest.len) return .incomplete;
+            at.* += j + 1;
+            if (j == 2) return switch (rest[2]) {
+                'A' => .up,
+                'B' => .down,
+                else => .none,
+            };
+            return .none;
+        }
+        // Alt with a key: neither the key nor Esc.
+        at.* += 2;
         return .none;
     }
     at.* += 1;
@@ -519,13 +581,21 @@ fn nextKey(bytes: []const u8, at: *usize) Press {
 fn keysOf(bytes: []const u8, into: []Press) []Press {
     var at: usize = 0;
     var n: usize = 0;
-    while (at < bytes.len and n < into.len) : (n += 1) into[n] = nextKey(bytes, &at);
+    while (at < bytes.len and n < into.len) : (n += 1) {
+        into[n] = nextKey(bytes, &at);
+        if (into[n] == .incomplete) return into[0 .. n + 1];
+    }
     return into[0..n];
 }
 
 test "keys, one at a time and in bursts" {
     var buf: [16]Press = undefined;
-    try std.testing.expectEqualSlices(Press, &.{.quit}, keysOf("\x1b", &buf));
+    try std.testing.expectEqualSlices(Press, &.{.incomplete}, keysOf("\x1b", &buf));
+    // A sequence cut by the end of a read waits for its rest; its letter is never a key.
+    try std.testing.expectEqualSlices(Press, &.{ .down, .incomplete }, keysOf("j\x1b[", &buf));
+    try std.testing.expectEqualSlices(Press, &.{.incomplete}, keysOf("\x1bO", &buf));
+    try std.testing.expectEqualSlices(Press, &.{ .none, .toggle }, keysOf("\x1bb\r", &buf));
+    try std.testing.expectEqualSlices(Press, &.{ .none, .down }, keysOf("\x1b[1;5Bj", &buf));
     try std.testing.expectEqualSlices(Press, &.{ .down, .down, .toggle }, keysOf("jj\r", &buf));
     try std.testing.expectEqualSlices(Press, &.{ .up, .down, .quit }, keysOf("\x1b[A\x1bOBq", &buf));
     try std.testing.expectEqualSlices(Press, &.{ .none, .down }, keysOf("\x1b[3~j", &buf));

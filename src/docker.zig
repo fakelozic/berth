@@ -86,7 +86,7 @@ pub const Client = struct {
     /// that, so any Docker berth can reach accepts its requests, old or new. Every field berth
     /// reads has been in the API since long before the oldest version a daemon still offers.
     pub fn negotiate(self: *Client, gpa: Allocator) Error!void {
-        const fd = try self.sendTo("GET", "/version", null);
+        const fd = try self.sendTo("GET", "/version", null, now() + timeout.quick);
         const reply = try self.finish(gpa, fd, timeout.quick);
         defer gpa.free(reply.body);
         if (reply.status != 200) return;
@@ -102,14 +102,19 @@ pub const Client = struct {
     /// Sends one request to the versioned API and returns the open connection, to be read with
     /// `finish`. Refused once `cancel` is set, so a cancelled batch sends nothing more.
     pub fn send(self: Client, method: []const u8, target: []const u8, body: ?[]const u8) Error!i32 {
-        var path: [192]u8 = undefined;
-        const full = std.fmt.bufPrint(&path, "/v{s}{s}", .{ self.version[0..self.version_len], target }) catch return error.BadReply;
-        return self.sendTo(method, full, body);
+        return self.sendBy(method, target, body, now() + timeout.quick);
     }
 
-    fn sendTo(self: Client, method: []const u8, path: []const u8, body: ?[]const u8) Error!i32 {
+    /// `send`, with connecting and writing done by `deadline` (milliseconds, as `now`).
+    pub fn sendBy(self: Client, method: []const u8, target: []const u8, body: ?[]const u8, deadline: u64) Error!i32 {
+        var path: [192]u8 = undefined;
+        const full = std.fmt.bufPrint(&path, "/v{s}{s}", .{ self.version[0..self.version_len], target }) catch return error.BadReply;
+        return self.sendTo(method, full, body, deadline);
+    }
+
+    fn sendTo(self: Client, method: []const u8, path: []const u8, body: ?[]const u8, deadline: u64) Error!i32 {
         if (cancelled()) return error.Cancelled;
-        const deadline = now() + timeout.quick;
+        if (now() >= deadline) return error.TimedOut;
         const fd = try connect(self.path, deadline);
         errdefer _ = linux.close(fd);
         // Head and body in one buffer, so a cancel can only ever cut the request short (which
@@ -123,9 +128,12 @@ pub const Client = struct {
     }
 
     /// Reads the whole reply on a connection from `send`, then closes it, whatever happens.
-    pub fn finish(_: Client, gpa: Allocator, fd: i32, limit_ms: u64) Error!Reply {
+    pub fn finish(self: Client, gpa: Allocator, fd: i32, limit_ms: u64) Error!Reply {
+        return self.finishBy(gpa, fd, now() + limit_ms);
+    }
+
+    pub fn finishBy(_: Client, gpa: Allocator, fd: i32, deadline: u64) Error!Reply {
         defer _ = linux.close(fd);
-        const deadline = now() + limit_ms;
         var raw: std.ArrayList(u8) = .empty;
         defer raw.deinit(gpa);
         var scan: Scanner = .{};
@@ -151,7 +159,12 @@ pub const Client = struct {
 
     /// One request, answered.
     pub fn call(self: Client, gpa: Allocator, method: []const u8, target: []const u8, body: ?[]const u8, limit_ms: u64) Error!Reply {
-        return self.finish(gpa, try self.send(method, target, body), limit_ms);
+        return self.callBy(gpa, method, target, body, now() + limit_ms);
+    }
+
+    /// One request whose connect, write and whole reply all happen by `deadline`.
+    pub fn callBy(self: Client, gpa: Allocator, method: []const u8, target: []const u8, body: ?[]const u8, deadline: u64) Error!Reply {
+        return self.finishBy(gpa, try self.sendBy(method, target, body, deadline), deadline);
     }
 };
 

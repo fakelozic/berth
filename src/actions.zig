@@ -74,9 +74,9 @@ fn startAll(arena: Allocator, client: docker.Client, project: model.Project, p: 
     const cs = project.containers;
     const sent = try arena.alloc(bool, cs.len);
     @memset(sent, false);
-    // When each container's wait began: once everything it needs had been asked to start.
-    const since = try arena.alloc(?u64, cs.len);
-    @memset(since, null);
+    // When each container's wait ends: its limit after everything it needs was asked to start.
+    const until = try arena.alloc(?u64, cs.len);
+    @memset(until, null);
     var remaining = cs.len;
     var ready: std.ArrayList(usize) = .empty;
     var checked: std.ArrayList(struct { need: model.Need, result: Check }) = .empty;
@@ -97,13 +97,14 @@ fn startAll(arena: Allocator, client: docker.Client, project: model.Project, p: 
                 if (!sent[need.index]) break false;
             } else true;
             if (!asked) continue;
-            const began = since[i] orelse docker.now();
-            since[i] = began;
-            var limit = ready_timeout_ms;
-            for (p.needs[i]) |need| if (need.wait == .completed) {
-                limit = job_timeout_ms;
+            const deadline = until[i] orelse blk: {
+                var limit = ready_timeout_ms;
+                for (p.needs[i]) |need| if (need.wait == .completed) {
+                    limit = job_timeout_ms;
+                };
+                break :blk docker.now() + limit;
             };
-            const deadline = began + limit;
+            until[i] = deadline;
             var waiting_on: ?usize = null;
             for (p.needs[i]) |need| {
                 // Each container is asked about once a round, however many wait on it.
@@ -131,13 +132,79 @@ fn startAll(arena: Allocator, client: docker.Client, project: model.Project, p: 
             } else try ready.append(arena, i);
         }
         if (ready.items.len > 0) {
-            try batch(arena, client, cs, ready.items, .start, out, failures);
-            for (ready.items) |i| sent[i] = true;
-            remaining -= ready.items.len;
+            const n = try dispatch(arena, client, cs, p, ready.items, until, sent, out, failures);
+            remaining -= n;
             if (failures.items.len > 0) return;
-            continue;
+            // Nothing went out when every one stopped being ready at the last look: wait.
+            if (n > 0) continue;
         }
         sleepMs(250);
+    }
+}
+
+/// Sends the starts for `ready`, each right after a fresh look at everything it needs, so the
+/// time between "ready" and the request is one reply, not a whole round. One that is no longer
+/// ready waits for the next round. Returns how many were sent (or were already up).
+fn dispatch(arena: Allocator, client: docker.Client, cs: []const model.Container, p: model.Plan, ready: []const usize, until: []const ?u64, sent: []bool, out: *Outcome, failures: *std.ArrayList(Failure)) Allocator.Error!usize {
+    var done: usize = 0;
+    var poll_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer poll_arena.deinit();
+    var start: usize = 0;
+    while (start < ready.len and failures.items.len == 0 and !docker.cancelled()) : (start += docker.max_in_flight) {
+        const part = ready[start..@min(start + docker.max_in_flight, ready.len)];
+        const open = try docker.Batch.init(arena, part.len);
+        defer open.closeRest();
+        for (part, 0..) |i, k| {
+            _ = poll_arena.reset(.retain_capacity);
+            const still = for (p.needs[i]) |need| {
+                switch (check(client, poll_arena.allocator(), cs[need.index], need.wait, until[i].?)) {
+                    .met => {},
+                    .waiting => break false,
+                    .failed => |e| {
+                        try failures.append(arena, .{ .container = cs[need.index].name, .message = try std.fmt.allocPrint(arena, "{s}, so the rest was not started", .{whyNotReady(e)}) });
+                        break false;
+                    },
+                }
+            } else true;
+            if (failures.items.len > 0) break;
+            if (!still) continue;
+            sent[i] = true;
+            done += 1;
+            const c = cs[i];
+            var target: [160]u8 = undefined;
+            const path = switch (requestFor(c, .start)) {
+                .none => {
+                    out.already += 1;
+                    continue;
+                },
+                .start => std.fmt.bufPrint(&target, "/containers/{s}/start", .{c.id}),
+                .unpause => std.fmt.bufPrint(&target, "/containers/{s}/unpause", .{c.id}),
+                .stop => unreachable,
+            } catch unreachable;
+            open.fds[k] = client.send("POST", path, null) catch |e| {
+                try failures.append(arena, .{ .container = c.name, .message = docker.describe(e) });
+                break;
+            };
+        }
+        try finishAll(arena, client, cs, part, open, out, failures);
+    }
+    return done;
+}
+
+/// Reads the replies of a batch: what changed, what already was, what failed.
+fn finishAll(arena: Allocator, client: docker.Client, cs: []const model.Container, part: []const usize, open: docker.Batch, out: *Outcome, failures: *std.ArrayList(Failure)) Allocator.Error!void {
+    for (part, 0..) |i, k| {
+        const c = cs[i];
+        const fd = open.take(k) orelse continue;
+        const reply = client.finish(arena, fd, docker.timeout.slow) catch |e| {
+            try failures.append(arena, .{ .container = c.name, .message = docker.describe(e) });
+            continue;
+        };
+        docker.expectDone(arena, reply) catch |e| {
+            try failures.append(arena, .{ .container = c.name, .message = try arena.dupe(u8, docker.describe(e)) });
+            continue;
+        };
+        if (reply.status == 304) out.already += 1 else out.changed += 1;
     }
 }
 
@@ -175,19 +242,7 @@ fn batch(arena: Allocator, client: docker.Client, containers: []const model.Cont
                 continue;
             };
         }
-        for (part, 0..) |i, k| {
-            const c = containers[i];
-            const fd = open.take(k) orelse continue;
-            const reply = client.finish(arena, fd, docker.timeout.slow) catch |e| {
-                try failures.append(arena, .{ .container = c.name, .message = docker.describe(e) });
-                continue;
-            };
-            docker.expectDone(arena, reply) catch |e| {
-                try failures.append(arena, .{ .container = c.name, .message = try arena.dupe(u8, docker.describe(e)) });
-                continue;
-            };
-            if (reply.status == 304) out.already += 1 else out.changed += 1;
-        }
+        try finishAll(arena, client, containers, part, open, out, failures);
     }
 }
 
@@ -212,8 +267,7 @@ const Check = union(enum) { met, waiting, failed: WaitError };
 fn check(client: docker.Client, a: Allocator, c: model.Container, want: model.Wait, deadline: u64) Check {
     var target: [128]u8 = undefined;
     const path = std.fmt.bufPrint(&target, "/containers/{s}/json", .{c.id}) catch unreachable;
-    const left = @max(deadline -| docker.now(), 1);
-    const reply = client.call(a, "GET", path, null, @min(left, docker.timeout.quick)) catch |e| return .{ .failed = switch (e) {
+    const reply = client.callBy(a, "GET", path, null, @min(deadline, docker.now() + docker.timeout.quick)) catch |e| return .{ .failed = switch (e) {
         error.TimedOut => error.TimedOut,
         error.Cancelled => error.Cancelled,
         else => error.Unreachable,
