@@ -178,6 +178,8 @@ pub const Project = struct {
 
 pub const Snapshot = struct {
     projects: []Project,
+    /// Every container answered its lookup.
+    complete: bool = true,
 
     /// A name exactly as `list` shows it (see `Project.ref`), or /NAME for any loose container.
     pub fn find(self: Snapshot, name: []const u8) ?*Project {
@@ -190,25 +192,44 @@ pub const Snapshot = struct {
 };
 
 /// Asks Docker for every container and groups them. Everything lives in `arena`.
-pub fn load(arena: Allocator, client: docker.Client) docker.Error!Snapshot {
-    const reply = try client.call(arena, "GET", "/containers/json?all=1", null, docker.timeout.quick);
-    if (reply.status != 200) {
-        docker.remember(arena, reply);
-        return error.DockerSaidNo;
-    }
-    const Listed = struct {
+/// Every container and its labels, from Docker's container list. Listing is the expensive
+/// request (with the containerd image store, Docker looks up each container's image for it);
+/// looking up one container is nearly free. So the TUI lists only when containers come or go,
+/// and refreshes everything else with `build`.
+pub const Listing = struct {
+    items: []const Listed,
+
+    pub const Listed = struct {
         Id: []const u8,
         Names: []const []const u8 = &.{},
         Image: []const u8 = "",
         State: []const u8 = "",
         Labels: ?std.json.ArrayHashMap([]const u8) = null,
     };
-    const listed = std.json.parseFromSliceLeaky([]Listed, arena, reply.body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return error.BadReply;
+};
 
+pub fn listAll(arena: Allocator, client: docker.Client) docker.Error!Listing {
+    const reply = try client.call(arena, "GET", "/containers/json?all=1", null, docker.timeout.quick);
+    if (reply.status != 200) {
+        docker.remember(arena, reply);
+        return error.DockerSaidNo;
+    }
+    const items = std.json.parseFromSliceLeaky([]Listing.Listed, arena, reply.body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return error.BadReply;
+    for (items) |l| if (!docker.validId(l.Id)) return error.BadReply;
+    return .{ .items = items };
+}
+
+pub fn load(arena: Allocator, client: docker.Client) docker.Error!Snapshot {
+    return build(arena, client, try listAll(arena, client));
+}
+
+/// The projects as they are now: each listed container looked up again for its state, health,
+/// policy and memory. `Snapshot.complete` is false when one could not be looked up (removed,
+/// say), so its state is the listing's, maybe old: time to list again.
+pub fn build(arena: Allocator, client: docker.Client, listing: Listing) docker.Error!Snapshot {
     var containers: std.ArrayList(Container) = .empty;
     var projects_of: std.ArrayList(?[]const u8) = .empty;
-    for (listed) |l| {
-        if (!docker.validId(l.Id)) return error.BadReply;
+    for (listing.items) |l| {
         var name: []const u8 = if (l.Names.len > 0) l.Names[0] else l.Id;
         if (name.len > 0 and name[0] == '/') name = name[1..];
         var project: ?[]const u8 = null;
@@ -232,11 +253,11 @@ pub fn load(arena: Allocator, client: docker.Client) docker.Error!Snapshot {
         try projects_of.append(arena, project);
     }
 
-    try inspectAll(arena, client, containers.items);
+    const complete = try inspectAll(arena, client, containers.items);
     for (containers.items) |*c| {
         if (c.up()) c.memory = readMemory(c.pid, c.id);
     }
-    return .{ .projects = try group(arena, containers.items, projects_of.items) };
+    return .{ .projects = try group(arena, containers.items, projects_of.items), .complete = complete };
 }
 
 pub const Inspected = struct {
@@ -260,7 +281,9 @@ pub fn parseInspected(arena: Allocator, body: []const u8) ?Inspected {
 
 /// Restart policy, health and the process come only from inspecting each container.
 /// A container Docker would not describe keeps its policy unknown, never a guess.
-fn inspectAll(arena: Allocator, client: docker.Client, containers: []Container) docker.Error!void {
+/// Looks every container up again. True when all answered.
+fn inspectAll(arena: Allocator, client: docker.Client, containers: []Container) docker.Error!bool {
+    var complete = true;
     var start: usize = 0;
     while (start < containers.len) : (start += docker.max_in_flight) {
         const part = containers[start..@min(start + docker.max_in_flight, containers.len)];
@@ -272,13 +295,24 @@ fn inspectAll(arena: Allocator, client: docker.Client, containers: []Container) 
             batch.fds[i] = client.send("GET", path, null) catch null;
         }
         for (part, 0..) |*c, i| {
+            complete = complete and batch.fds[i] != null;
             const fd = batch.take(i) orelse continue;
             const reply = client.finish(arena, fd, docker.timeout.quick) catch |e| switch (e) {
                 error.Cancelled, error.OutOfMemory => |x| return x,
-                else => continue,
+                else => {
+                    complete = false;
+                    continue;
+                },
             };
-            if (reply.status != 200) continue;
-            const info = parseInspected(arena, reply.body) orelse continue;
+            if (reply.status != 200) {
+                complete = false;
+                continue;
+            }
+            const info = parseInspected(arena, reply.body) orelse {
+                complete = false;
+                continue;
+            };
+            if (info.State.Status.len > 0) c.state = info.State.Status;
             // Only what Docker said counts. A reply without the field leaves it unknown, so
             // boot off can never skip a container whose policy it did not see.
             if (info.HostConfig) |h| if (h.RestartPolicy) |r| if (r.Name) |name| {
@@ -293,6 +327,7 @@ fn inspectAll(arena: Allocator, client: docker.Client, containers: []Container) 
             };
         }
     }
+    return complete;
 }
 
 /// Compose writes `service:condition:restart[:required]` items, comma separated.

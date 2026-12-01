@@ -120,6 +120,13 @@ def _serve(conn):
             if not chunk:
                 return
             body += chunk
+        if method == "GET" and re.match(r"^(?:/v\d+\.\d+)?/events\?", target):
+            # The event stream would tell of every container; the test stream stays quiet
+            # (open, no events) until berth hangs up.
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n")
+            while conn.recv(4096):
+                pass
+            return
         m = ALLOWED.match(target)
         ok = bool(m) and (m.group(2) is None or is_ours(m.group(2)))
         if ok and m.group(2) is None and m.group(1) != "/containers/json":

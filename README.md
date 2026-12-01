@@ -22,7 +22,7 @@ Start and stop your Docker projects, and choose which start when the computer st
 - **Real memory**: what the containers hold, from their cgroups. File cache is left out, so it is less than `docker stats` shows, and closer to the truth.
 - **Start order**: Compose `depends_on` with its conditions (started, healthy, completed successfully): each container starts as soon as what it waits for holds. Broken dependencies are refused before anything changes. Without `depends_on`, data stores go first, and the rest once they are healthy.
 - **Boot on/off**: sets the restart policy, so a project you rarely use stops taking memory from the moment you log in. (At boot Docker starts everything at once, without health-check waits, and only containers that have run at least once.)
-- **Fast**: talks to the Docker socket directly. One static 500 KB program, about 20 ms and 1.5 MB per command; no Docker CLI, no root.
+- **Light**: talks to the Docker socket directly. One static 600 KB program, about 50 ms and 1.5 MB per command; no Docker CLI, no root. The open TUI uses 1.7 MB and next to no CPU, and spares Docker too: it lists containers only when they come or go, and otherwise looks up the ones it knows.
 
 ## Use
 

@@ -12,6 +12,12 @@ const out = @import("out.zig");
 pub const Result = enum { ok, unreachable_docker, failed };
 
 const reload_ms: u64 = 2000;
+/// A full container list is costly for Docker (see model.Listing). It is redone when Docker
+/// says a container was created, removed or renamed, on r, when a lookup fails, and at
+/// least this often in case the event stream missed something.
+const relist_ms: u64 = 60_000;
+/// Docker's event stream, only container create, destroy and rename.
+const events_path = "/events?filters=%7B%22type%22%3A%5B%22container%22%5D%2C%22event%22%3A%5B%22create%22%2C%22destroy%22%2C%22rename%22%5D%7D";
 
 var quit_signal = std.atomic.Value(bool).init(false);
 
@@ -94,6 +100,14 @@ const Screen = struct {
     color: bool,
     arena: std.heap.ArenaAllocator,
     snap: ?model.Snapshot = null,
+    /// The last container list, kept across refreshes in its own arena.
+    list_arena: std.heap.ArenaAllocator,
+    listing: ?model.Listing = null,
+    listed_at: u64 = 0,
+    /// List again at the next reload.
+    relist: bool = true,
+    /// Docker's event stream, when connected.
+    events: ?i32 = null,
     /// The selected project's identity (a loose container's ID, or a project's name), so the
     /// cursor stays on the same thing when the list changes, even when a namesake appears.
     /// When that project goes away, the key stays as it was and no longer matches any row:
@@ -129,14 +143,50 @@ const Screen = struct {
         self.forgetShown();
         self.stale = true;
         _ = self.arena.reset(.retain_capacity);
-        self.snap = model.load(self.arena.allocator(), self.client) catch |e| blk: {
+        self.snap = self.fetch() catch |e| blk: {
             self.reachable = e != error.DockerUnreachable;
             if (e != error.Cancelled) self.say(if (self.reachable) docker.describe(e) else "Cannot reach Docker. Is it running?", true);
+            // Whatever went wrong, start from a fresh list next time.
+            self.relist = true;
             break :blk null;
         };
         if (self.snap != null) self.reachable = true;
         self.loaded_at = docker.now();
         self.findSelected();
+    }
+
+    /// Lists only when needed; otherwise looks up the containers already known, which costs
+    /// Docker next to nothing. A container that no longer answers means the list is old.
+    fn fetch(self: *Screen) docker.Error!model.Snapshot {
+        const due = self.listing == null or self.relist or docker.now() - self.listed_at >= relist_ms;
+        if (!due) {
+            const snap = try model.build(self.arena.allocator(), self.client, self.listing.?);
+            if (snap.complete) return snap;
+            _ = self.arena.reset(.retain_capacity);
+        }
+        if (self.events == null) self.events = self.client.send("GET", events_path, null) catch null;
+        _ = self.list_arena.reset(.retain_capacity);
+        self.listing = null;
+        self.listing = try model.listAll(self.list_arena.allocator(), self.client);
+        self.listed_at = docker.now();
+        self.relist = false;
+        return model.build(self.arena.allocator(), self.client, self.listing.?);
+    }
+
+    /// Reads what Docker sent on the event stream. Anything at all means a container came,
+    /// went or was renamed (the stream carries nothing else; its first bytes are the reply
+    /// head, which costs one extra list).
+    fn eventsReady(self: *Screen) void {
+        const fd = self.events orelse return;
+        var sink: [4096]u8 = undefined;
+        const n = linux.read(fd, &sink, sink.len);
+        if (linux.errno(n) == .AGAIN) return;
+        if (linux.errno(n) != .SUCCESS or n == 0) {
+            _ = linux.close(fd);
+            self.events = null;
+        }
+        self.relist = true;
+        self.reload();
     }
 
     fn projects(self: *Screen) []model.Project {
@@ -420,9 +470,14 @@ pub fn run(client: docker.Client, no_color: bool) Result {
         .client = client,
         .color = !no_color,
         .arena = std.heap.ArenaAllocator.init(gpa),
+        .list_arena = std.heap.ArenaAllocator.init(gpa),
         .frame = .{ .gpa = gpa },
     };
     defer screen.arena.deinit();
+    defer screen.list_arena.deinit();
+    defer if (screen.events) |fd| {
+        _ = linux.close(fd);
+    };
     defer screen.frame.list.deinit(gpa);
 
     // Handlers first: from here on, any way out goes through the restore below.
@@ -467,9 +522,17 @@ pub fn run(client: docker.Client, no_color: bool) Result {
             if (quit_signal.load(.acquire)) break :loop;
             // After a move or a reload, whatever is already waiting is read before the next draw.
             const catch_up = moved or screen.stale;
-            var fds = [_]linux.pollfd{.{ .fd = 0, .events = linux.POLL.IN, .revents = 0 }};
+            var fds = [_]linux.pollfd{
+                .{ .fd = 0, .events = linux.POLL.IN, .revents = 0 },
+                // A negative fd is skipped by poll.
+                .{ .fd = screen.events orelse -1, .events = linux.POLL.IN, .revents = 0 },
+            };
             const wait: i32 = if (have > 0) 50 else if (catch_up) 0 else @intCast(@min(reload_ms, reload_ms -| (docker.now() - screen.loaded_at)) + 1);
-            const ready = linux.poll(&fds, 1, wait);
+            const ready = linux.poll(&fds, 2, wait);
+            if (linux.errno(ready) == .SUCCESS and fds[1].revents != 0) {
+                screen.eventsReady();
+                if (fds[0].revents == 0) continue;
+            }
             if (linux.errno(ready) != .SUCCESS or ready == 0) {
                 if (have > 0) {
                     // The rest never came: Esc alone quits; a cut-off sequence is dropped.
@@ -521,6 +584,7 @@ pub fn run(client: docker.Client, no_color: bool) Result {
                     },
                     .refresh => {
                         screen.message_len = 0;
+                        screen.relist = true;
                         screen.reload();
                     },
                     .none => {},

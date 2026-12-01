@@ -143,7 +143,10 @@ Boot on, or off when every container's restart policy is already
 .BR always .
 .TP
 .B r
-Reload now. The screen reloads by itself every 2 seconds. The window must be at least 46
+Reload now, listing every container again. The screen refreshes by itself every 2 seconds
+by looking up the containers it knows, which costs Docker little; the full list, which costs
+Docker more, is redone when Docker reports a container created, removed or renamed, and at
+least once a minute. The window must be at least 46
 columns by 6 rows.
 .TP
 .BR q ", " Esc ", " Ctrl+C
