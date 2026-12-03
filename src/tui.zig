@@ -8,10 +8,13 @@ const docker = @import("docker.zig");
 const model = @import("model.zig");
 const actions = @import("actions.zig");
 const out = @import("out.zig");
+const service = @import("service.zig");
 
 pub const Result = enum { ok, unreachable_docker, failed };
 
 const reload_ms: u64 = 2000;
+/// How long the question to stop Docker must be on screen before y answers it.
+const confirm_delay_ms: u64 = 400;
 /// A full container list is costly for Docker (see model.Listing). It is redone when Docker
 /// says a container was created, removed or renamed, on r, when a lookup fails, and at
 /// least this often in case the event stream missed something.
@@ -62,11 +65,28 @@ fn ctrlCSignals(on: bool) void {
     _ = linux.tcsetattr(0, .NOW, &mode);
 }
 
+/// Leaves the TUI's screen for the shell's, in the shell's terminal mode, so systemctl can ask
+/// for a password; `resumeScreen` comes back.
+fn suspendScreen() void {
+    _ = out.writeAll(1, "\x1b[0m\x1b[?2004l\x1b[?7h\x1b[?25h\x1b[?1049l");
+    // The shell's mode, so the prompt reads a line and Ctrl+C cancels it; but Ctrl+\ and
+    // Ctrl+Z stay off, so neither kills nor stops berth with its screen half put away.
+    var mode = saved;
+    mode.cc[@backingInt(linux.V.QUIT)] = 0;
+    mode.cc[@backingInt(linux.V.SUSP)] = 0;
+    _ = linux.tcsetattr(0, .NOW, &mode);
+}
+
+fn resumeScreen() void {
+    _ = linux.tcsetattr(0, .NOW, &raw_mode);
+    _ = out.writeAll(1, "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?2004h\x1b[2J");
+}
+
 /// Puts the terminal back: used on every normal exit and by the panic handler, so even a bug
 /// never leaves the shell in raw mode on the alternate screen.
 pub fn restore() void {
     if (!active.swap(false, .acq_rel)) return;
-    _ = out.writeAll(1, "\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l");
+    _ = out.writeAll(1, "\x1b[0m\x1b[?2004l\x1b[?7h\x1b[?25h\x1b[?1049l");
     _ = linux.tcsetattr(0, .NOW, &saved);
 }
 
@@ -128,6 +148,21 @@ const Screen = struct {
     message_bad: bool = false,
     loaded_at: u64 = 0,
     reachable: bool = true,
+    /// Docker's own service, as systemd last said; asked again only when Docker comes or goes,
+    /// after d, and on r (it runs systemctl, so not every reload).
+    daemon_arena: std.heap.ArenaAllocator,
+    daemon: ?service.Status = null,
+    daemon_memory: ?u64 = null,
+    /// Whether this is the system's Docker (no DOCKER_HOST elsewhere): only then does d act.
+    system_docker: bool = true,
+    /// d asks; y, once the whole question was on screen in this window size, stops Docker.
+    confirm_stop: bool = false,
+    confirm_shown: bool = false,
+    confirm_size: [2]u16 = .{ 0, 0 },
+    confirm_at: u64 = 0,
+    /// Whether systemd was asked about Docker's service yet: where it cannot answer (no
+    /// systemd), asking again every reload would only cost.
+    daemon_tried: bool = false,
     frame: out.Buf,
 
     fn on(self: *Screen, code: []const u8) []const u8 {
@@ -143,16 +178,63 @@ const Screen = struct {
         self.forgetShown();
         self.stale = true;
         _ = self.arena.reset(.retain_capacity);
-        self.snap = self.fetch() catch |e| blk: {
-            self.reachable = e != error.DockerUnreachable;
-            if (e != error.Cancelled) self.say(if (self.reachable) docker.describe(e) else "Cannot reach Docker. Is it running?", true);
-            // Whatever went wrong, start from a fresh list next time.
-            self.relist = true;
-            break :blk null;
+        const was = self.reachable;
+        self.snap = blk: {
+            // Docker was away: it may be a different version now.
+            if (!was) self.client.negotiate(self.arena.allocator()) catch |e| break :blk self.failed(e, was);
+            break :blk self.fetch() catch |e| self.failed(e, was);
         };
-        if (self.snap != null) self.reachable = true;
+        if (self.snap != null) {
+            self.reachable = true;
+            if (!was or !self.daemon_tried) self.refreshDaemon();
+        }
+        self.daemon_memory = if (self.daemon) |d| d.memoryNow() else null;
         self.loaded_at = docker.now();
         self.findSelected();
+    }
+
+    fn failed(self: *Screen, e: docker.Error, was: bool) ?model.Snapshot {
+        self.reachable = e != error.DockerUnreachable;
+        // Whatever went wrong, start from a fresh list next time.
+        self.relist = true;
+        if (!self.reachable and (was or !self.daemon_tried)) self.refreshDaemon();
+        // Docker being off (or masked) is said on the screen itself, not as an error.
+        if (e != error.Cancelled and !(!self.reachable and self.daemonExplains()))
+            self.say(if (self.reachable) docker.describe(e) else self.unreachableText(), true);
+        return null;
+    }
+
+    fn refreshDaemon(self: *Screen) void {
+        // Another Docker (DOCKER_HOST): its service is not docker.service; say nothing of it.
+        if (!self.system_docker) return;
+        self.daemon_tried = true;
+        const was: ?service.State = if (self.daemon) |d| d.state else null;
+        _ = self.daemon_arena.reset(.retain_capacity);
+        self.daemon = service.status(self.daemon_arena.allocator()) catch null;
+        const now_state: ?service.State = if (self.daemon) |d| d.state else null;
+        // The question was about the Docker that was: it no longer holds.
+        if (was != now_state) self.cancelConfirm();
+    }
+
+    /// Docker's service is down, or on its way up or down.
+    fn dockerOff(self: *Screen) bool {
+        const d = self.daemon orelse return false;
+        return d.state.off();
+    }
+
+    /// The service's state alone says why Docker cannot be reached: the screen shows it.
+    fn daemonExplains(self: *Screen) bool {
+        const d = self.daemon orelse return false;
+        return d.state.off() or d.state == .masked;
+    }
+
+    /// Why Docker cannot be reached, as far as berth can tell.
+    fn unreachableText(self: *Screen) []const u8 {
+        const d = self.daemon orelse return "Cannot reach Docker. Is it running?";
+        return switch (d.state) {
+            .running, .on_demand => "Docker runs, but its socket refused berth. Are you in the docker group?",
+            else => "Cannot reach Docker. Is it running?",
+        };
     }
 
     /// Lists only when needed; otherwise looks up the containers already known, which costs
@@ -242,7 +324,10 @@ const Screen = struct {
         self.remember();
     }
 
+    /// Any new message replaces the question to stop Docker, so it no longer holds either.
     fn say(self: *Screen, text: []const u8, bad: bool) void {
+        self.confirm_stop = false;
+        self.confirm_shown = false;
         const n = @min(text.len, self.message.len);
         @memcpy(self.message[0..n], text[0..n]);
         self.message_len = n;
@@ -250,6 +335,8 @@ const Screen = struct {
     }
 
     fn sayf(self: *Screen, bad: bool, comptime fmt: []const u8, args: anytype) void {
+        self.confirm_stop = false;
+        self.confirm_shown = false;
         const text = std.fmt.bufPrint(&self.message, fmt, args) catch self.message[0..self.message.len];
         self.message_len = text.len;
         self.message_bad = bad;
@@ -314,6 +401,121 @@ const Screen = struct {
         self.reload();
     }
 
+    /// d: start Docker when it is off; when it runs, ask first, since every container stops.
+    /// Returns whether it did anything the person must see before typing on.
+    fn dockerKey(self: *Screen) bool {
+        // Typed at a screen that no longer shows what is: what d would do may have changed.
+        if (self.stale) return false;
+        if (!self.system_docker) {
+            self.say("DOCKER_HOST points to another Docker: d works only on the system's docker.service", true);
+            return false;
+        }
+        const d = self.daemon orelse {
+            self.say("berth starts and stops Docker only when systemd runs it (docker.service)", true);
+            return false;
+        };
+        switch (d.state) {
+            .missing, .broken => {
+                self.say("berth starts and stops Docker only when systemd runs it (docker.service)", true);
+                return false;
+            },
+            .masked => {
+                self.say("docker.service is masked: unmask it with systemctl first", true);
+                return false;
+            },
+            else => {},
+        }
+        if (!self.reachable and d.state.startable()) {
+            self.dockerChange(.start);
+            return true;
+        }
+        if (d.state == .starting or d.state == .stopping) {
+            self.sayf(false, "Docker is {s}; wait a moment", .{d.state.word()});
+            return false;
+        }
+        if (!self.reachable) {
+            self.say(self.unreachableText(), true);
+            return false;
+        }
+        var up: usize = 0;
+        for (self.projects()) |p| up += p.upCount();
+        if (up > 0) {
+            self.sayf(false, "Stop Docker and its {d} running container{s}? y stops it, any other key keeps it", .{ up, if (up == 1) "" else "s" });
+        } else {
+            self.say("Stop Docker? y stops it, any other key keeps it", false);
+        }
+        // After the message: `say` clears the question.
+        self.confirm_stop = true;
+        self.confirm_shown = false;
+        return true;
+    }
+
+    /// y: the answer to the question d asked, if the person saw all of it, in this window.
+    fn confirmKey(self: *Screen) bool {
+        if (!self.confirm_stop) return false;
+        // On screen, whole, in this window, and long enough to have been read: not a y that
+        // came in the same rush of input as the d.
+        const seen = self.confirm_shown and std.mem.eql(u16, &terminalSize(), &self.confirm_size) and
+            docker.now() -| self.confirm_at >= confirm_delay_ms;
+        self.cancelConfirm();
+        if (!seen) return false;
+        self.dockerChange(.stop);
+        return true;
+    }
+
+    fn cancelConfirm(self: *Screen) void {
+        if (!self.confirm_stop) return;
+        self.confirm_stop = false;
+        self.confirm_shown = false;
+        self.message_len = 0;
+    }
+
+    fn dockerChange(self: *Screen, what: service.Change) void {
+        const starting = what == .start;
+        self.say(if (starting) "Starting Docker..." else "Stopping Docker...", false);
+        self.draw();
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        // Ctrl+C stays a plain key here: once systemd has the job it finishes it anyway, so
+        // stopping systemctl would only hide what happens. At a password prompt Ctrl+C does
+        // reach systemctl (and cancels), and berth ignores it meanwhile.
+        const ignore: linux.Sigaction = .{ .handler = .{ .handler = linux.SIG.IGN }, .mask = linux.sigemptyset(), .flags = 0 };
+        var before: linux.Sigaction = undefined;
+        _ = linux.sigaction(.INT, &ignore, &before);
+        defer _ = linux.sigaction(.INT, &before, null);
+        var result = service.change(a, what, .quiet) catch |e| failedChange(e);
+        if (result.needs_password) {
+            suspendScreen();
+            _ = out.writeAll(1, if (starting) "berth: systemd wants your password to start Docker.\n" else "berth: systemd wants your password to stop Docker.\n");
+            result = service.change(a, what, .ask) catch |e| failedChange(e);
+            resumeScreen();
+        }
+        // Keys pressed meanwhile were typed at a screen that is about to change.
+        _ = linux.ioctl(0, linux.T.CFLSH, 0);
+        if (!result.ok) {
+            self.sayf(true, "Docker {s} failed: {s}", .{ if (starting) "start" else "stop", result.message });
+        } else if (!result.changed) {
+            // (A failure above may still have changed something; the reload shows what.)
+            self.say(if (starting) "Docker is already running" else "Docker is already stopped", false);
+        } else {
+            self.sayf(false, "{s} Docker ({d:.1} s)", .{ if (starting) "Started" else "Stopped", @as(f64, @floatFromInt(result.elapsed_ms)) / 1000 });
+        }
+        self.refreshDaemon();
+        self.relist = true;
+        // Treat Docker as just come or gone, so the version is asked again.
+        self.reachable = !starting;
+        self.reload();
+    }
+
+    fn failedChange(e: service.Error) service.Result {
+        return .{ .ok = false, .message = switch (e) {
+            error.OutOfMemory => "out of memory",
+            error.Cancelled => "cancelled",
+            error.NoSystemctl => "systemctl could not be run",
+        } };
+    }
+
     fn report(self: *Screen, ref: []const u8, word: []const u8, outcome: actions.Outcome) void {
         if (outcome.ok()) {
             self.sayf(false, "{s} {s} ({d:.1} s)", .{ word, ref, @as(f64, @floatFromInt(outcome.elapsed_ms)) / 1000 });
@@ -339,6 +541,7 @@ const Screen = struct {
         o.text("\x1b[H");
         if (width < min_width or height < min_height) {
             self.forgetShown();
+            self.confirm_shown = false;
             var note: [64]u8 = undefined;
             o.text(out.clipVisible(std.fmt.bufPrint(&note, "berth: make the window bigger ({d}x{d}). q quits", .{ min_width, min_height }) catch "", width));
             o.text("\x1b[K\x1b[J");
@@ -359,7 +562,13 @@ const Screen = struct {
         var mem_buf: [16]u8 = undefined;
         var right_buf: [64]u8 = undefined;
         // When the kernel would not say for some project, the sum is a floor, and says so.
-        const right = std.fmt.bufPrint(&right_buf, "{d} of {d} running  {s}{s}", .{ up, list.len, if (partial) "at least " else "", out.megabytes(&mem_buf, memory) }) catch "";
+        var daemon_buf: [16]u8 = undefined;
+        const right = if (!self.reachable and self.daemonExplains())
+            "Docker is off"
+        else if (self.daemon_memory) |dm|
+            std.fmt.bufPrint(&right_buf, "{d} of {d} running  {s}{s}   Docker {s}", .{ up, list.len, if (partial) "at least " else "", out.megabytes(&mem_buf, memory), out.megabytes(&daemon_buf, dm) }) catch ""
+        else
+            std.fmt.bufPrint(&right_buf, "{d} of {d} running  {s}{s}", .{ up, list.len, if (partial) "at least " else "", out.megabytes(&mem_buf, memory) }) catch "";
         o.print(" {s}berth{s}", .{ self.on("\x1b[1m"), self.off() });
         pad(o, width -| (6 + right.len + 1));
         o.print("{s}{s}{s}\x1b[K\r\n\x1b[K\r\n", .{ self.on("\x1b[2m"), right, self.off() });
@@ -381,7 +590,18 @@ const Screen = struct {
         if (room > 0 and self.selected >= self.top + room) self.top = self.selected + 1 - room;
         var used: usize = 0;
         if (list.len == 0) {
-            self.line(width, "   No containers yet. Create them with docker compose up or docker run.", .{});
+            const d_state: ?service.State = if (self.daemon) |d| d.state else null;
+            if (!self.reachable and d_state != null and d_state.?.startable()) {
+                self.line(width, "   Docker is not running. Press d to start it.", .{});
+            } else if (!self.reachable and d_state != null and (d_state.? == .starting or d_state.? == .stopping)) {
+                self.line(width, "   Docker is {s}.", .{d_state.?.word()});
+            } else if (!self.reachable and d_state == .masked) {
+                self.line(width, "   docker.service is masked: systemd will not start Docker.", .{});
+            } else if (!self.reachable) {
+                self.line(width, "   Cannot reach Docker.", .{});
+            } else {
+                self.line(width, "   No containers yet. Create them with docker compose up or docker run.", .{});
+            }
             used += 1;
         }
         var highlighted = false;
@@ -439,13 +659,19 @@ const Screen = struct {
             o.print(" {s}{s}{s}", .{ self.on(if (self.message_bad) "\x1b[31m" else "\x1b[36m"), out.clipVisible(self.message[0..self.message_len], width - 2), self.off() });
         }
         o.text("\x1b[K\r\n");
-        const keys = if (width >= 72) " \u{2191}\u{2193} move   enter start/stop   x stop   b boot on/off   r refresh   q quit" else " \u{2191}\u{2193} enter x b r q";
+        const keys = if (width >= 84) " \u{2191}\u{2193} move   enter start/stop   x stop   b boot on/off   d docker   r refresh   q quit" else " \u{2191}\u{2193} enter x b d r q";
         o.print("{s}{s}{s}\x1b[K", .{ self.on("\x1b[2m"), keys, self.off() });
         o.flush(1);
         // Only now has the person seen which row is highlighted.
         // Only if the highlighted row really was drawn.
         setKey(self.gpa, &self.shown_key, if (highlighted) list[self.selected] else null);
         self.shown_size = size;
+        // The question to stop Docker is on screen now, if all of it fit: y answers it.
+        if (self.confirm_stop and !self.confirm_shown and out.fit(self.message[0..self.message_len], 10_000).cells <= width - 2) {
+            self.confirm_shown = true;
+            self.confirm_size = size;
+            self.confirm_at = docker.now();
+        }
     }
 };
 
@@ -463,7 +689,7 @@ fn terminalSize() [2]u16 {
     return .{ 80, 24 };
 }
 
-pub fn run(client: docker.Client, no_color: bool) Result {
+pub fn run(client: docker.Client, no_color: bool, system_docker: bool) Result {
     const gpa = std.heap.page_allocator;
     var screen: Screen = .{
         .gpa = gpa,
@@ -471,10 +697,13 @@ pub fn run(client: docker.Client, no_color: bool) Result {
         .color = !no_color,
         .arena = std.heap.ArenaAllocator.init(gpa),
         .list_arena = std.heap.ArenaAllocator.init(gpa),
+        .daemon_arena = std.heap.ArenaAllocator.init(gpa),
+        .system_docker = system_docker,
         .frame = .{ .gpa = gpa },
     };
     defer screen.arena.deinit();
     defer screen.list_arena.deinit();
+    defer screen.daemon_arena.deinit();
     defer if (screen.events) |fd| {
         _ = linux.close(fd);
     };
@@ -487,7 +716,8 @@ pub fn run(client: docker.Client, no_color: bool) Result {
     _ = linux.sigaction(.INT, &act, null);
 
     screen.reload();
-    if (!screen.reachable) return .unreachable_docker;
+    // Docker switched off is something the TUI can fix (d); anything else unreachable is not.
+    if (!screen.reachable and !(screen.daemon != null and screen.daemon.?.state.off())) return .unreachable_docker;
     screen.remember();
 
     if (linux.errno(linux.tcgetattr(0, &saved)) != .SUCCESS) return .failed;
@@ -506,12 +736,14 @@ pub fn run(client: docker.Client, no_color: bool) Result {
     // Alternate screen, cursor hidden, line wrap off; `restore` undoes all of it.
     active.store(true, .release);
     defer restore();
-    _ = out.writeAll(1, "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J");
+    // Bracketed paste on: a paste arrives marked, and none of it is taken as keys.
+    _ = out.writeAll(1, "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?2004h\x1b[2J");
 
     // Input is kept across reads only for the start of a key that was cut in two (an arrow's
     // ESC [ in one read, its letter in the next).
     var buf: [256]u8 = undefined;
     var have: usize = 0;
+    var pasting = false;
     loop: while (!quit_signal.load(.acquire)) {
         screen.draw();
         // Keys typed in one go are one burst, however the terminal splits them: after a move,
@@ -557,6 +789,20 @@ pub fn run(client: docker.Client, no_color: bool) Result {
             var at: usize = 0;
             while (at < total and !acted) {
                 const key = nextKey(buf[0..total], &at);
+                // A paste is text, never keys: all of it is skipped (and withdraws the question).
+                if (key == .paste_start or key == .paste_end) {
+                    pasting = key == .paste_start;
+                    screen.cancelConfirm();
+                    continue;
+                }
+                if (pasting) {
+                    if (key != .incomplete) {
+                        screen.cancelConfirm();
+                        continue;
+                    }
+                }
+                // Only y answers the question; any other key (d too) withdraws it.
+                if (key != .yes and key != .incomplete) screen.cancelConfirm();
                 switch (key) {
                     .incomplete => {
                         have = total - at;
@@ -582,12 +828,25 @@ pub fn run(client: docker.Client, no_color: bool) Result {
                             acted = true;
                         }
                     },
+                    .yes => {
+                        if (screen.confirmKey()) {
+                            _ = linux.ioctl(0, linux.T.CFLSH, 0);
+                            acted = true;
+                        }
+                    },
+                    .docker => {
+                        if (screen.dockerKey()) {
+                            _ = linux.ioctl(0, linux.T.CFLSH, 0);
+                            acted = true;
+                        }
+                    },
                     .refresh => {
                         screen.message_len = 0;
                         screen.relist = true;
+                        screen.refreshDaemon();
                         screen.reload();
                     },
-                    .none => {},
+                    .none, .paste_start, .paste_end => {},
                 }
             }
             if (acted) {
@@ -602,7 +861,7 @@ pub fn run(client: docker.Client, no_color: bool) Result {
     return .ok;
 }
 
-const Press = enum { quit, up, down, toggle, stop, boot, refresh, none, incomplete };
+const Press = enum { quit, up, down, toggle, stop, boot, docker, yes, refresh, paste_start, paste_end, none, incomplete };
 
 /// Reads one key from `bytes` at `at` and moves past it. Arrow keys are three bytes; Esc on
 /// its own (nothing after it in the same read) quits.
@@ -639,6 +898,8 @@ fn nextKey(bytes: []const u8, at: *usize) Press {
             }
             if (j == rest.len) return .incomplete;
             at.* += j + 1;
+            if (rest[j] == '~' and std.mem.eql(u8, rest[2..j], "200")) return .paste_start;
+            if (rest[j] == '~' and std.mem.eql(u8, rest[2..j], "201")) return .paste_end;
             if (j == 2) return switch (rest[2]) {
                 'A' => .up,
                 'B' => .down,
@@ -658,6 +919,8 @@ fn nextKey(bytes: []const u8, at: *usize) Press {
         '\r', '\n', ' ' => .toggle,
         'x', 'X' => .stop,
         'b', 'B' => .boot,
+        'd', 'D' => .docker,
+        'y', 'Y' => .yes,
         'r', 'R' => .refresh,
         else => .none,
     };
@@ -689,5 +952,7 @@ test "keys, one at a time and in bursts" {
     try std.testing.expectEqualSlices(Press, &.{ .none, .down }, keysOf("\x1b[3~j", &buf));
     try std.testing.expectEqualSlices(Press, &.{ .none, .boot }, keysOf("\x1b[Cb", &buf));
     try std.testing.expectEqualSlices(Press, &.{.quit}, keysOf("\x03", &buf));
+    try std.testing.expectEqualSlices(Press, &.{ .docker, .docker, .yes }, keysOf("dDy", &buf));
+    try std.testing.expectEqualSlices(Press, &.{ .paste_start, .docker, .yes, .paste_end, .down }, keysOf("\x1b[200~dy\x1b[201~j", &buf));
     try std.testing.expectEqualSlices(Press, &.{}, keysOf("", &buf));
 }

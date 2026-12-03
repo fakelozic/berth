@@ -362,10 +362,30 @@ def unreachable_docker_exits_3():
     assert code == 2
 
 
+def docker_status_and_mistakes():
+    # Read-only: the state of the real Docker service, through systemd.
+    code, out, err = berth("docker", "--json", env={"DOCKER_HOST": ""})
+    assert code == 0, (code, out, err)
+    status = json.loads(out)
+    assert set(status) == {"state", "boot", "memory_bytes"}, status
+    assert status["state"] == "running", status
+    assert status["boot"] in ("yes", "no", "on-demand", "unknown"), status
+    # Through the test filter, DOCKER_HOST is not the system's Docker: berth docker refuses
+    # before it even reads which docker command it is (an unknown one shows that). No real
+    # start, stop or boot is ever run here: a broken guard must not be able to switch the
+    # host's Docker off.
+    for args in (["docker"], ["docker", "--json"], ["docker", "frobnicate"]):
+        code, out, err = berth(*args)
+        assert code == 2 and "DOCKER_HOST" in err and out == "", (args, code, out, err)
+    for args in (["docker", "boot"], ["docker", "boot", "maybe"], ["docker", "frobnicate"], ["docker", "--all"], ["docker", "status", "x"]):
+        code, out, err = berth(*args, env={"DOCKER_HOST": ""})
+        assert code == 2 and err.startswith("berth: ") and out == "", (args, code, out, err)
+
+
 def help_is_complete():
     for args in (["--help"], ["-h"], ["help"]):
         code, out, _ = berth(*args)
-        assert code == 0 and "Exit status" in out and "--json" in out and "TUI keys" in out
+        assert code == 0 and "Exit status" in out and "--json" in out and "TUI keys" in out and "DOCKER:" in out
     code, out, _ = berth("--version")
     assert code == 0 and out.startswith("berth ")
 
@@ -692,7 +712,7 @@ try:
     for t in (lists_projects_and_loose_containers, start_waits_for_the_data_store, memory_is_reported_while_running,
               starting_again_is_not_an_error, stop_is_quick_and_complete, compose_depends_on_sets_the_waves,
               an_unhealthy_data_store_stops_the_start, boot_on_and_off, mistakes_exit_2_and_change_nothing,
-              unreachable_docker_exits_3, help_is_complete, not_a_terminal_means_list,
+              unreachable_docker_exits_3, docker_status_and_mistakes, help_is_complete, not_a_terminal_means_list,
               same_name_project_and_container, a_job_must_finish_before_the_rest,
               each_service_starts_when_its_own_wait_is_over, a_failed_job_stops_the_start,
               broken_dependencies_change_nothing, paused_containers_are_stopped_and_unpaused,

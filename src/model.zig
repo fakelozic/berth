@@ -459,7 +459,7 @@ fn isContainerGroup(part: []const u8, id: []const u8) bool {
         std.mem.endsWith(u8, part, post) and std.mem.eql(u8, part[pre.len .. pre.len + id.len], id);
 }
 
-fn readFile(path: [:0]const u8, buf: []u8) ?[]const u8 {
+pub fn readFile(path: [:0]const u8, buf: []u8) ?[]const u8 {
     const rc = linux.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
     if (linux.errno(rc) != .SUCCESS) return null;
     const fd: i32 = @intCast(rc);

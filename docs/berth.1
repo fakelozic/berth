@@ -18,6 +18,10 @@ berth \- start and stop Docker projects, and choose which start at boot
 .B berth boot on\fR|\fBoff
 .IR NAME ...\&
 .RB | " \-\-all" " [" \-\-json ]
+.br
+.B berth docker
+.RB [ start | stop | "boot on" | "boot off" ]
+.RB [ \-\-json ]
 .SH DESCRIPTION
 .B berth
 shows your Docker projects with their state, the memory they really use, and whether they
@@ -65,6 +69,17 @@ Sets every container's restart policy to
 .B no
 (it stays stopped). See
 .BR BOOT .
+.TP
+.B docker
+Docker itself: whether its service runs, whether it starts at boot, and the memory dockerd
+and containerd hold. See
+.BR DOCKER .
+.TP
+.BR "docker start" ", " "docker stop"
+Start or stop Docker's system service. Stopping it stops every container.
+.TP
+.BR "docker boot on" | off
+Start Docker when the computer starts, or not.
 .TP
 .B help
 The usage text. Also
@@ -127,6 +142,65 @@ With
 .BR no ,
 Docker also does not restart a container that crashes. BOOT says unknown when Docker would
 not describe a container.
+.SH DOCKER
+.B berth docker
+works on the system's Docker service with
+.BR systemctl ,
+so systemd's own rules (polkit) decide who may: usually your password, asked in the terminal
+or by the desktop's dialog. It is asked only when standard input, output and error are all a
+terminal and there is no
+.BR \-\-json ;
+otherwise nothing is asked and the command fails instead.
+.PP
+STATE is running, starting, stopping, stopped, failed, on-demand (only
+.B docker.socket
+runs, and the first use of Docker starts it), masked, missing or broken.
+.B "docker stop"
+stops
+.B docker.socket
+and
+.BR docker.service ,
+so nothing starts Docker again just by using it.
+.B containerd.service
+keeps running, since other things may use it. Containers stop as Docker shuts down (unless
+Docker's live-restore is on); those whose BOOT is yes start again when Docker does.
+.B "docker boot on"
+enables
+.BR docker.service ;
+.B "docker boot off"
+disables
+.B docker.service
+and
+.BR docker.socket .
+BOOT yes means enabled for every boot: a runtime-only link, gone at reboot, counts as no.
+MEMORY is dockerd's own, and containerd's while Docker runs, counted as for containers.
+.PP
+Only Docker run by systemd as
+.B docker.service
+is managed: not rootless Docker, Docker Desktop, or a
+.B DOCKER_HOST
+that points elsewhere.
+.PP
+To start and stop Docker without a password, a polkit rule can allow it for the
+.B docker
+group, whose members can already do anything with Docker. As root, in
+.BR /etc/polkit-1/rules.d/50-berth-docker.rules :
+.PP
+.nf
+// The docker group may start and stop Docker's own units.
+polkit.addRule(function(action, subject) {
+  var units = ["docker.service", "docker.socket"];
+  var verb = action.lookup("verb");
+  if (action.id == "org.freedesktop.systemd1.manage-units" &&
+      units.indexOf(action.lookup("unit")) >= 0 &&
+      (verb == "start" || verb == "stop") &&
+      subject.isInGroup("docker") && subject.local && subject.active)
+    return polkit.Result.YES;
+});
+.fi
+.PP
+berth asks systemd for one unit at a time, so such a rule applies: systemd 262 checks a request
+for several units at once differently, and the bus may refuse it outright.
 .SH TUI
 .TP
 .BR Up / Down ", " j / k
@@ -142,6 +216,14 @@ Stop the project, also when only part of it is up.
 Boot on, or off when every container's restart policy is already
 .BR always .
 .TP
+.B d
+Start Docker when it is off. When it runs, asks first, since every container stops with it:
+.B y
+stops it, once the whole question has been on screen for a moment in the same window size;
+any other key keeps it. Pasted text never counts as keys. When systemd wants a
+password, the TUI makes way for the terminal while it is asked. The title shows Docker's own
+memory.
+.TP
 .B r
 Reload now, listing every container again. The screen refreshes by itself every 2 seconds
 by looking up the containers it knows, which costs Docker little; the full list, which costs
@@ -151,6 +233,8 @@ columns by 6 rows.
 .TP
 .BR q ", " Esc ", " Ctrl+C
 Quit. Ctrl+C while a start, stop or boot change runs cancels what is not sent yet, then quits.
+It does not stop Docker's own start or stop: systemd finishes that whatever berth does. At a
+password prompt, Ctrl+C cancels the request.
 .PP
 Enter,
 .B x
@@ -168,7 +252,16 @@ prints
   "state","health","restart_policy","boot","memory_bytes"}]}]}
 .fi
 .PP
-.BR start ", " stop " and " boot
+.B docker \-\-json
+prints
+.PP
+.nf
+{"state","boot","memory_bytes"}
+.fi
+.PP
+.BR start ", " stop ", " boot ,
+and
+.BR "docker start" ", " stop " and " boot
 print
 .PP
 .nf
@@ -176,6 +269,16 @@ print
   "elapsed_ms","failures":[{"container","message"}]}]}
 .fi
 .PP
+For the docker commands,
+.B name
+is
+.B docker
+and a failure's
+.B container
+is the unit that failed, such as
+.BR docker.service ;
+.B changed
+is 1 when anything changed, even if a later step failed.
 .B ref
 is the name to pass to commands.
 .BR memory_bytes ,
@@ -184,7 +287,9 @@ is the name to pass to commands.
 and a container's
 .B boot
 are null when unknown. Failures go into the JSON on standard output; standard error stays
-empty. Commands never ask questions.
+empty. With
+.B \-\-json
+nothing ever asks a question.
 .SH EXIT STATUS
 .TP
 .B 0
@@ -197,7 +302,8 @@ Something failed; the failures say what. Also when the output could not be writt
 Bad usage, or a NAME that is not there. Nothing was changed.
 .TP
 .B 3
-Docker could not be reached when berth asked for the containers.
+Docker could not be reached when berth asked for the containers. The docker commands do not
+need Docker running; they give 1 when systemd said no, or wanted a password and could not ask.
 .SH ENVIRONMENT
 .TP
 .B DOCKER_HOST
@@ -212,7 +318,10 @@ berth list
 berth stop shop blog
 berth boot off \-\-all
 berth start shop \-\-json
+berth docker stop
 .fi
 .SH SEE ALSO
 .BR docker (1),
-.BR docker-compose (1)
+.BR docker-compose (1),
+.BR systemctl (1),
+.BR polkit (8)
