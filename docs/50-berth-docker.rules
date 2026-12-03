@@ -1,0 +1,11 @@
+// The docker group may start and stop Docker's own units.
+// Install as root: install -m 644 docs/50-berth-docker.rules /etc/polkit-1/rules.d/
+polkit.addRule(function(action, subject) {
+  var units = ["docker.service", "docker.socket"];
+  var verb = action.lookup("verb");
+  if (action.id == "org.freedesktop.systemd1.manage-units" &&
+      units.indexOf(action.lookup("unit")) >= 0 &&
+      (verb == "start" || verb == "stop") &&
+      subject.isInGroup("docker") && subject.local && subject.active)
+    return polkit.Result.YES;
+});

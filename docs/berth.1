@@ -184,7 +184,9 @@ that points elsewhere.
 To start and stop Docker without a password, a polkit rule can allow it for the
 .B docker
 group, whose members can already do anything with Docker. As root, in
-.BR /etc/polkit-1/rules.d/50-berth-docker.rules :
+.BR /etc/polkit-1/rules.d/50-berth-docker.rules
+(the source has it as
+.BR docs/50-berth-docker.rules ):
 .PP
 .nf
 // The docker group may start and stop Docker's own units.
